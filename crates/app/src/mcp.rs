@@ -80,17 +80,22 @@ impl AuditEntry {
     }
 }
 
-/// Append one JSONL audit entry to `path` (creates parent dirs if needed).
+/// Append one JSONL audit entry to `path` (creates parent dirs if needed,
+/// and restricts file permissions to `0600` on Unix).
 pub fn append_audit_log(path: &Path, entry: &AuditEntry) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
     let line = serde_json::to_string(entry)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     writeln!(file, "{line}")
@@ -297,13 +302,42 @@ pub fn serve_stdio() -> io::Result<()> {
 }
 
 /// Run the MCP server on a loopback TCP address (e.g. `127.0.0.1:7777`).
+///
+/// Rejects non-loopback addresses so the server is never exposed to the network.
 pub fn serve_tcp(addr: &str) -> io::Result<()> {
-    let listener = std::net::TcpListener::bind(addr)?;
-    for stream in listener.incoming() {
-        let stream = stream?;
-        let reader = io::BufReader::new(stream.try_clone()?);
-        let mut writer = stream;
-        let _ = serve_stream(reader, &mut writer);
+    let parsed: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid addr: {e}")))?;
+    if !parsed.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to bind non-loopback address {parsed}"),
+        ));
+    }
+    let listener = std::net::TcpListener::bind(parsed)?;
+    for incoming in listener.incoming() {
+        let stream = match incoming {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("mcp tcp accept error: {e}");
+                continue;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+        let cloned = match stream.try_clone() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("mcp tcp clone error: {e}");
+                continue;
+            }
+        };
+        std::thread::spawn(move || {
+            let reader = io::BufReader::new(cloned);
+            let mut writer = stream;
+            if let Err(e) = serve_stream(reader, &mut writer) {
+                eprintln!("mcp tcp client error: {e}");
+            }
+        });
     }
     Ok(())
 }
@@ -334,16 +368,24 @@ pub fn serve_stream<R: BufRead, W: Write>(reader: R, writer: &mut W) -> io::Resu
                     let sql = args
                         .and_then(|a| a.get("sql"))
                         .and_then(|v| v.as_str())
-                        .map(str::to_owned);
+                        .map(|s| {
+                            if s.len() > 256 {
+                                format!("{}…", &s[..256])
+                            } else {
+                                s.to_owned()
+                            }
+                        });
                     let read_only = args
                         .and_then(|a| a.get("read_only"))
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
                     let status = if r.error.is_some() { "error" } else { "ok" };
-                    let _ = append_audit_log(
+                    if let Err(e) = append_audit_log(
                         &audit_path,
                         &AuditEntry::new(tool, conn_id, sql, read_only, status),
-                    );
+                    ) {
+                        eprintln!("mcp audit log error: {e}");
+                    }
                 }
                 r
             }
@@ -531,5 +573,11 @@ mod tests {
         };
         let resp = handle_request(&req);
         assert_eq!(resp.error.unwrap().code, -32001);
+    }
+
+    #[test]
+    fn serve_tcp_rejects_non_loopback_address() {
+        let err = serve_tcp("0.0.0.0:0").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
