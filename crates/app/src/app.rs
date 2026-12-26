@@ -854,12 +854,6 @@ impl TermdbApp {
         let Some(panel) = self.record_panel.take() else {
             return;
         };
-        let columns = self
-            .open_tables
-            .get(&panel.key)
-            .map(|o| o.columns.clone())
-            .unwrap_or_default();
-        let fields = panel.fields;
         let save = true;
         let close = false;
         if !close {
