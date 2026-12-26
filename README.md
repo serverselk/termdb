@@ -1,13 +1,11 @@
 # termdb
 
 A lightweight, native multi-engine database client for **MySQL** and
-**PostgreSQL**.
+**PostgreSQL** (with `SQLite` model/config support).
 
 termdb is a fast, no-electron alternative to heavy DB GUIs: a single native
-binary, immediate-mode UI, and all database work off the UI thread. Originally
-written as a Rust rewrite of an Electron SQL client, it keeps the same
-field-level session tools (browse, filter, edit, run SQL, export) without the
-webview.
+binary powered by **Rune** (`anomalyco/rune`), with all database work off the
+UI thread and first-class MCP support for AI coding agents.
 
 ## Features
 
@@ -35,7 +33,7 @@ webview.
 ## Requirements
 
 - Rust (stable, 1.8x+) — `cargo`
-- A display + the usual GUI dev libraries on Linux (Wayland/X11 via `egui`)
+- A display + GPU/windowing libraries on Linux (Wayland/X11 via **Rune**)
 
 ## Quick start
 
@@ -50,20 +48,38 @@ cargo run
 
 Passwords are stored in the OS keyring and never written into the UI log.
 
+## AI Agent & MCP Support
+
+`termdb` ships with a built-in JSON-RPC 2.0 MCP server and headless CLI mode:
+
+```sh
+termdb --mcp                         # stdio MCP server
+termdb --mcp-tcp 127.0.0.1:7777      # loopback-only TCP MCP server
+termdb connections list              # JSON list of saved connections (no passwords)
+```
+
+Environment variables for hardening MCP access:
+
+- `TERMDB_MCP_TOKEN` — optional shared token required on `tools/call` (`params.token`).
+- `TERMDB_MCP_READ_ONLY=1` — forces `read_only=true` server-side regardless of client input.
+- `TERMDB_MCP_READ_TIMEOUT_SECS` — idle read timeout for TCP clients (default `300`).
+
+All MCP `tools/call` requests are logged to `mcp-audit.jsonl` (mode `0600` on Unix) with SQL truncated on a UTF-8 character boundary. See [AGENTS.md](AGENTS.md) for agent safety defaults.
+
 ## Architecture
 
-egui runs immediate-mode on the UI thread and never touches the network. A
-dedicated thread hosts a tokio runtime (sqlx pools); the two sides talk over
-`mpsc` channels drained every frame.
+Rune runs on the UI thread and never touches the network. A dedicated thread
+hosts a tokio runtime (sqlx pools); the two sides talk over `mpsc` channels
+drained on each poll tick.
 
 ```
-UI thread (egui)  ──requests──▶  tokio runtime  ──sqlx──▶  MySQL / PostgreSQL
+UI thread (Rune)  ──requests──▶  tokio runtime  ──sqlx──▶  MySQL / PostgreSQL
       ▲                             │
       └───────────── events / results ─┘
 ```
 
 - `crates/app` — the native GUI (`src/app/ui/{header,sidebar,table,query}`),
-  the backend worker (`src/db`), theme & Omarchy sync (`src/theme.rs`)
+  the backend worker (`src/db`), MCP server (`src/mcp.rs`), theme & Omarchy sync (`src/theme.rs`)
 - `crates/core` — shared repos: `rusqlite` config store, `keyring` vault,
   models (no UI dependencies)
 
@@ -105,8 +121,9 @@ dev/compose.yaml        # local test databases
 
 ## Roadmap
 
-- **More database engines** (SQLite, SQL Server, Oracle, CockroachDB…)
-- MCP server (JSON-RPC on loopback) so AI tooling can drive the client
+- **Full live SQLite pool & more engines** (SQL Server, Oracle, CockroachDB…)
+- **Interactive Rune text inputs** for the query editor, filters, and record modal
+- **Live Backend execution** inside MCP `tools/call` (`list_databases`, `list_tables`, `describe_table`, `query`, `explain_query`)
 - SSH tunnels, ERD view, and schema/DDL helpers
 
 ## Contributing
