@@ -1140,3 +1140,56 @@ pub fn view(app: &TermdbApp, cx: &mut Cx<TermdbApp>) -> El {
     }
     root
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn headless_layout_renders_core_chrome() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(TermdbApp::new(), view, (1200.0, 800.0), env);
+        rt.frame(0.0);
+
+        assert!(rt.find("header").is_some(), "header should be rendered");
+        assert!(rt.find("sidebar").is_some(), "sidebar should be rendered");
+        assert!(
+            rt.find("workspace").is_some(),
+            "workspace should be rendered"
+        );
+        assert!(
+            rt.find("btn-new-conn").is_some(),
+            "+ NEW CONNECTION button should exist"
+        );
+        assert!(
+            rt.find("btn-settings").is_some(),
+            "settings button should exist"
+        );
+    }
+
+    #[test]
+    fn headless_clicking_settings_opens_modal() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(TermdbApp::new(), view, (1200.0, 800.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("settings-modal").is_none());
+
+        let (x, y) = rt.find("btn-settings").expect("settings button exists");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.show_settings, "show_settings should flip true");
+        assert!(
+            rt.find("settings-modal").is_some(),
+            "settings modal should render"
+        );
+    }
+}
