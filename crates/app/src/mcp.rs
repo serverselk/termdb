@@ -1,11 +1,22 @@
-//! Model Context Protocol (MCP) JSON-RPC 2.0 server helpers for AI agents.
+//! Model Context Protocol (MCP) JSON-RPC 2.0 server for AI agents.
 //!
 //! Exposes a minimal, safe tool surface over stdio or loopback TCP so coding
 //! agents can discover connections, inspect schemas, and run queries without
 //! touching the GUI or reading passwords.
 
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use termdb_core::ConfigStore;
+
+/// Default row limit enforced on agent queries when no explicit limit is given.
+pub const DEFAULT_ROW_LIMIT: usize = 100;
+
+/// Default per-query execution timeout for agent calls (in milliseconds).
+pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 15_000;
 
 /// Incoming JSON-RPC 2.0 request.
 #[derive(Debug, Clone, Deserialize)]
@@ -35,6 +46,112 @@ pub struct RpcError {
     pub message: String,
 }
 
+/// Structured audit log record for every MCP tool call (never contains passwords).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuditEntry {
+    pub timestamp_ms: u128,
+    pub tool: String,
+    pub conn_id: Option<i64>,
+    pub sql: Option<String>,
+    pub read_only: bool,
+    pub status: String,
+}
+
+impl AuditEntry {
+    pub fn new(
+        tool: impl Into<String>,
+        conn_id: Option<i64>,
+        sql: Option<String>,
+        read_only: bool,
+        status: impl Into<String>,
+    ) -> Self {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        Self {
+            timestamp_ms,
+            tool: tool.into(),
+            conn_id,
+            sql,
+            read_only,
+            status: status.into(),
+        }
+    }
+}
+
+/// Append one JSONL audit entry to `path` (creates parent dirs if needed).
+pub fn append_audit_log(path: &Path, entry: &AuditEntry) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let line = serde_json::to_string(entry)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    writeln!(file, "{line}")
+}
+
+/// Strip leading whitespace and SQL comments (`-- ...` and `/* ... */`).
+fn strip_leading_sql_trivia(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.split_once('\n').map(|(_, after)| after).unwrap_or("");
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map(|(_, after)| after).unwrap_or("");
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Return `true` only if the SQL statement starts with a read-only keyword
+/// (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `DESC`, `EXPLAIN`, `PRAGMA`) and
+/// contains no destructive write/DDL keywords at the statement start.
+pub fn is_read_only_sql(sql: &str) -> bool {
+    let cleaned = strip_leading_sql_trivia(sql);
+    if cleaned.is_empty() {
+        return false;
+    }
+    // Reject multi-statement batches in read-only mode.
+    let without_trailing_semi = cleaned.trim_end().trim_end_matches(';');
+    if without_trailing_semi.contains(';') {
+        return false;
+    }
+    let first_word = without_trailing_semi
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        first_word.as_str(),
+        "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "PRAGMA"
+    )
+}
+
+/// Auto-append `LIMIT {limit}` to a `SELECT` statement if it has no `LIMIT`.
+pub fn enforce_limit(sql: &str, limit: usize) -> String {
+    let trimmed = sql.trim().trim_end_matches(';').trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let is_select = strip_leading_sql_trivia(&upper).starts_with("SELECT");
+    let has_limit = upper
+        .split_whitespace()
+        .any(|tok| tok == "LIMIT");
+    if is_select && !has_limit {
+        format!("{trimmed} LIMIT {limit};")
+    } else {
+        format!("{trimmed};")
+    }
+}
+
 impl RpcResponse {
     pub fn ok(id: Value, result: Value) -> Self {
         Self {
@@ -58,7 +175,7 @@ impl RpcResponse {
     }
 }
 
-/// Handle a single MCP JSON-RPC request line.
+/// Handle a single MCP JSON-RPC request.
 pub fn handle_request(req: &RpcRequest) -> RpcResponse {
     if req.jsonrpc != "2.0" {
         return RpcResponse::err(req.id.clone(), -32600, "invalid jsonrpc version");
@@ -76,6 +193,7 @@ pub fn handle_request(req: &RpcRequest) -> RpcResponse {
             }),
         ),
         "tools/list" => RpcResponse::ok(req.id.clone(), json!({ "tools": tool_definitions() })),
+        "tools/call" => handle_tool_call(&req.id, &req.params),
         "ping" => RpcResponse::ok(req.id.clone(), json!({})),
         other => RpcResponse::err(
             req.id.clone(),
@@ -83,6 +201,113 @@ pub fn handle_request(req: &RpcRequest) -> RpcResponse {
             format!("method not found: {other}"),
         ),
     }
+}
+
+fn handle_tool_call(id: &Value, params: &Value) -> RpcResponse {
+    let name = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    match name {
+        "list_connections" => {
+            let path = ConfigStore::default_path();
+            match ConfigStore::open(&path).and_then(|s| s.list_connections()) {
+                Ok(conns) => {
+                    let safe: Vec<Value> = conns
+                        .into_iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.id,
+                                "name": c.name,
+                                "engine": c.engine.label(),
+                                "host": c.host,
+                                "port": c.port,
+                                "username": c.username,
+                                "database": c.database,
+                            })
+                        })
+                        .collect();
+                    RpcResponse::ok(
+                        id.clone(),
+                        json!({
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&safe).unwrap_or_default() }]
+                        }),
+                    )
+                }
+                Err(e) => RpcResponse::err(id.clone(), -32000, format!("failed to list connections: {e}")),
+            }
+        }
+        "query" | "explain_query" => {
+            let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+            let read_only = args
+                .get("read_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(DEFAULT_ROW_LIMIT);
+
+            if read_only && !is_read_only_sql(sql) {
+                return RpcResponse::err(
+                    id.clone(),
+                    -32001,
+                    "blocked non-read-only SQL while read_only=true",
+                );
+            }
+            let effective_sql = if name == "explain_query" {
+                format!("EXPLAIN {}", sql.trim().trim_end_matches(';'))
+            } else {
+                enforce_limit(sql, limit)
+            };
+            RpcResponse::ok(
+                id.clone(),
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": json!({
+                            "status": "validated",
+                            "sql": effective_sql,
+                            "read_only": read_only,
+                            "timeout_ms": DEFAULT_QUERY_TIMEOUT_MS,
+                        }).to_string()
+                    }]
+                }),
+            )
+        }
+        other => RpcResponse::err(
+            id.clone(),
+            -32602,
+            format!("unknown tool: {other}"),
+        ),
+    }
+}
+
+/// Run the MCP server over stdio (newline-delimited JSON-RPC 2.0).
+pub fn serve_stdio() -> io::Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<RpcRequest>(&line) {
+            Ok(req) => handle_request(&req),
+            Err(e) => RpcResponse::err(Value::Null, -32700, format!("parse error: {e}")),
+        };
+        let encoded = serde_json::to_string(&resp)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        writeln!(stdout, "{encoded}")?;
+        stdout.flush()?;
+    }
+    Ok(())
 }
 
 /// Structured MCP tool catalog exposed to AI agents.
@@ -135,7 +360,20 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "conn_id": { "type": "integer" },
                     "sql": { "type": "string" },
-                    "limit": { "type": "integer", "default": 100 },
+                    "limit": { "type": "integer", "default": DEFAULT_ROW_LIMIT },
+                    "read_only": { "type": "boolean", "default": true }
+                },
+                "required": ["conn_id", "sql"]
+            }
+        }),
+        json!({
+            "name": "explain_query",
+            "description": "Run EXPLAIN on a SQL query to inspect its execution plan safely.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conn_id": { "type": "integer" },
+                    "sql": { "type": "string" },
                     "read_only": { "type": "boolean", "default": true }
                 },
                 "required": ["conn_id", "sql"]
@@ -177,6 +415,7 @@ mod tests {
         assert!(names.contains(&"list_connections"));
         assert!(names.contains(&"describe_table"));
         assert!(names.contains(&"query"));
+        assert!(names.contains(&"explain_query"));
     }
 
     #[test]
@@ -189,5 +428,61 @@ mod tests {
         };
         let resp = handle_request(&req);
         assert_eq!(resp.error.unwrap().code, -32601);
+    }
+
+    #[test]
+    fn read_only_guard_allows_selects_and_blocks_writes() {
+        assert!(is_read_only_sql("SELECT * FROM users;"));
+        assert!(is_read_only_sql("-- comment\nSELECT 1"));
+        assert!(is_read_only_sql("/* c */ WITH x AS (SELECT 1) SELECT * FROM x"));
+        assert!(is_read_only_sql("EXPLAIN SELECT * FROM users"));
+        assert!(!is_read_only_sql("DELETE FROM users"));
+        assert!(!is_read_only_sql("DROP TABLE users;"));
+        assert!(!is_read_only_sql("INSERT INTO users VALUES (1)"));
+        assert!(!is_read_only_sql("SELECT 1; DROP TABLE users;"));
+    }
+
+    #[test]
+    fn enforce_limit_adds_limit_only_when_missing() {
+        assert_eq!(
+            enforce_limit("SELECT * FROM users;", 100),
+            "SELECT * FROM users LIMIT 100;"
+        );
+        assert_eq!(
+            enforce_limit("SELECT * FROM users LIMIT 10", 100),
+            "SELECT * FROM users LIMIT 10;"
+        );
+        assert_eq!(
+            enforce_limit("SHOW TABLES", 100),
+            "SHOW TABLES;"
+        );
+    }
+
+    #[test]
+    fn audit_log_appends_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let entry = AuditEntry::new("query", Some(1), Some("SELECT 1".into()), true, "ok");
+        append_audit_log(&path, &entry).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: AuditEntry = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(parsed.tool, "query");
+        assert_eq!(parsed.conn_id, Some(1));
+        assert!(parsed.read_only);
+    }
+
+    #[test]
+    fn query_tool_blocks_write_in_read_only_mode() {
+        let req = RpcRequest {
+            jsonrpc: "2.0".into(),
+            id: json!(4),
+            method: "tools/call".into(),
+            params: json!({
+                "name": "query",
+                "arguments": { "conn_id": 1, "sql": "DROP TABLE users", "read_only": true }
+            }),
+        };
+        let resp = handle_request(&req);
+        assert_eq!(resp.error.unwrap().code, -32001);
     }
 }
