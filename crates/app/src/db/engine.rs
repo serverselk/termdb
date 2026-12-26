@@ -63,6 +63,8 @@ pub enum EngineError {
     MissingPassword(String),
     #[error("unsupported filter operator '{0}'")]
     InvalidOp(String),
+    #[error("unsupported operation: {0}")]
+    Unsupported(String),
     #[error("sqlx: {0}")]
     Sqlx(#[from] sqlx::Error),
 }
@@ -161,6 +163,9 @@ impl LiveSession {
                     base: PoolBase::Mysql,
                 })
             }
+            Engine::Sqlite => Err(EngineError::Unsupported(
+                "SQLite live pool support is not enabled yet".into(),
+            )),
         }
     }
 
@@ -590,7 +595,7 @@ fn pg_column(row: &sqlx::postgres::PgRow) -> Column {
 /// Quote a table name as an identifier for the engine.
 fn quote_table(table: &str, engine: Engine) -> String {
     match engine {
-        Engine::Postgres => format!("\"{}\"", table.replace('"', "\"\"")),
+        Engine::Postgres | Engine::Sqlite => format!("\"{}\"", table.replace('"', "\"\"")),
         Engine::Mysql => format!("`{}`", table.replace('`', "``")),
     }
 }
@@ -599,7 +604,7 @@ fn quote_table(table: &str, engine: Engine) -> String {
 /// database, so they need the `db`.`table` qualified form.
 fn quote_ref(database: &str, table: &str, engine: Engine) -> String {
     match engine {
-        Engine::Postgres => quote_table(table, engine),
+        Engine::Postgres | Engine::Sqlite => quote_table(table, engine),
         Engine::Mysql => format!(
             "`{}`.`{}`",
             database.replace('`', "``"),
@@ -612,6 +617,7 @@ fn quote_ref(database: &str, table: &str, engine: Engine) -> String {
 fn cast_text(column: &str, engine: Engine) -> String {
     match engine {
         Engine::Postgres => format!("\"{}\"::text", column.replace('"', "\"\"")),
+        Engine::Sqlite => format!("CAST(\"{}\" AS TEXT)", column.replace('"', "\"\"")),
         Engine::Mysql => format!("CAST(`{}` AS CHAR)", column.replace('`', "``")),
     }
 }
@@ -677,7 +683,7 @@ fn col_type<'a>(columns: &'a [Column], name: &str) -> &'a str {
 fn placeholder(engine: Engine, index: usize, ty: &str) -> String {
     match engine {
         Engine::Postgres => format!("CAST(${} AS {ty})", index + 1),
-        Engine::Mysql => "?".to_owned(),
+        Engine::Mysql | Engine::Sqlite => "?".to_owned(),
     }
 }
 

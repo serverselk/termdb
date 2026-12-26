@@ -40,6 +40,7 @@ impl From<ConnectionRow> for ConnectionConfig {
             name: row.name,
             engine: match row.engine.as_str() {
                 "postgres" => Engine::Postgres,
+                "sqlite" => Engine::Sqlite,
                 _ => Engine::Mysql,
             },
             host: row.host,
@@ -59,6 +60,7 @@ impl From<&ConnectionConfig> for ConnectionRow {
             engine: match cfg.engine {
                 Engine::Mysql => "mysql",
                 Engine::Postgres => "postgres",
+                Engine::Sqlite => "sqlite",
             }
             .to_owned(),
             host: cfg.host.clone(),
