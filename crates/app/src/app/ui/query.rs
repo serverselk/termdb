@@ -1,330 +1,199 @@
-//! Query-editor card, query history, results, and a slim log — plus the SQL
-//! token-highlighting layouter and the read-only results grid.
+//! Query-editor card, query history, and read-only results grid in Rune.
 
-use std::sync::Arc;
+use rune::{Cx, El, ScrollSpec, col, row, text};
 
-use egui::{text::Galley, FontId, RichText, TextBuffer};
-use egui_extras::{Column as TableColumn, TableBuilder};
-
-use super::{primary_button, section_header, RESULTS_GRID_HEIGHT};
+use super::{divider, outline_button, primary_button, section_header, RESULTS_GRID_HEIGHT};
 use crate::app::TermdbApp;
 use termdb::db::Request;
 
 impl TermdbApp {
     /// Collapsible QUERY EDITOR card with a right-aligned ▶ RUN button.
-    pub(crate) fn ui_query_card(&mut self, ui: &mut egui::Ui) {
-        let mut open = self.query_open;
-        let mut run = false;
-        let run_enabled = {
-            let live = self
-                .selected_id
-                .map(|id| self.live.contains_key(&id))
-                .unwrap_or(false);
-            live && !self.query_text.trim().is_empty()
-        };
-        section_header(ui, &mut open, "QUERY EDITOR", |ui| {
-            if ui
-                .add_enabled(run_enabled, primary_button("▶ RUN"))
-                .clicked()
-            {
-                run = true;
-            }
+    pub(crate) fn ui_query_card(&self, _cx: &mut Cx<TermdbApp>) -> El {
+        let pal = crate::theme::palette();
+        let open = self.query_open;
+        let live = self
+            .selected_id
+            .map(|id| self.live.contains_key(&id))
+            .unwrap_or(false);
+        let run_enabled = live && !self.query_text.trim().is_empty();
+
+        let right = primary_button("btn-run-query", "▶ RUN", run_enabled, |s| {
+            s.run_query();
         });
+
+        let mut card = col().gap(6.0).child(section_header(
+            "sec-query",
+            open,
+            "QUERY EDITOR",
+            |s| s.query_open = !s.query_open,
+            right,
+        ));
+
         if open {
-            ui.add_space(4.0);
-            ui.add(
-                egui::TextEdit::multiline(&mut self.query_text)
-                    .code_editor()
-                    .hint_text("SELECT * FROM table_name;")
-                    .desired_rows(5)
-                    .layouter(&mut sql_layouter),
-            );
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("ad-hoc SQL runs on the selected connection (results below)")
-                    .small()
-                    .color(crate::theme::palette().text_dim),
-            );
+            let preview = if self.query_text.trim().is_empty() {
+                "SELECT * FROM table_name;".to_owned()
+            } else {
+                self.query_text.clone()
+            };
+            let preview_color = if self.query_text.trim().is_empty() {
+                pal.text_dim
+            } else {
+                pal.text
+            };
+            card = card
+                .child(divider())
+                .child(
+                    col()
+                        .key("query-editor-box")
+                        .w_full()
+                        .min_h(96.0)
+                        .padding(10.0)
+                        .fill(pal.raised)
+                        .border(1.0, pal.border_strong)
+                        .child(text(preview).color(preview_color)),
+                )
+                .child(
+                    text("ad-hoc SQL runs on the selected connection (results below)")
+                        .color(pal.text_dim),
+                );
         }
-        self.query_open = open;
-        if run {
-            self.run_query();
-        }
+        card
     }
 
     /// Collapsible QUERY HISTORY card.
-    pub(crate) fn ui_history_card(&mut self, ui: &mut egui::Ui) {
-        let mut open = self.history_open;
-        let mut clear = false;
-        let mut clicked_sql: Option<String> = None;
-        section_header(ui, &mut open, "QUERY HISTORY", |ui| {
-            if !self.history.is_empty() && ui.small_button("Clear").clicked() {
-                clear = true;
-            }
-        });
+    pub(crate) fn ui_history_card(&self) -> El {
+        let pal = crate::theme::palette();
+        let open = self.history_open;
+
+        let right = if !self.history.is_empty() {
+            outline_button("btn-clear-history", "Clear", true, |s| {
+                s.backend.send(Request::ClearHistory {});
+            })
+        } else {
+            row()
+        };
+
+        let mut card = col().gap(6.0).child(section_header(
+            "sec-history",
+            open,
+            "QUERY HISTORY",
+            |s| s.history_open = !s.history_open,
+            right,
+        ));
+
         if open {
+            card = card.child(divider());
             if self.history.is_empty() {
-                ui.label(
-                    RichText::new("No query history")
-                        .color(crate::theme::palette().text_dim)
-                        .italics(),
-                );
-            }
-            for entry in &self.history {
-                if ui
-                    .selectable_label(false, crate::app::short(&entry.sql))
-                    .clicked()
-                {
-                    clicked_sql = Some(entry.sql.clone());
+                card = card.child(text("No query history").color(pal.text_dim));
+            } else {
+                for (i, entry) in self.history.iter().enumerate() {
+                    let sql = entry.sql.clone();
+                    card = card.child(
+                        row()
+                            .key(format!("hist-{i}"))
+                            .w_full()
+                            .px(6.0)
+                            .py(3.0)
+                            .hover(pal.hover)
+                            .focusable(true)
+                            .on_press(move |s: &mut TermdbApp| {
+                                s.query_text = sql.clone();
+                                s.run_query();
+                            })
+                            .child(text(crate::app::short(&entry.sql)).color(pal.text)),
+                    );
                 }
             }
         }
-        self.history_open = open;
-        if let Some(sql) = clicked_sql {
-            self.query_text = sql;
-            self.run_query();
-        }
-        if clear {
-            self.backend.send(Request::ClearHistory {});
-        }
+        card
     }
 
-    /// Collapsible RESULTS card: last query output + export.
-    pub(crate) fn ui_results_card(&mut self, ui: &mut egui::Ui) {
-        let mut open = self.results_open;
-        let mut export: Option<&'static str> = None;
-        section_header(ui, &mut open, "RESULTS", |ui| {
-            if let Some(state) = &self.query_state {
-                ui.label(
-                    RichText::new(format!(
+    /// Collapsible RESULTS card: last query output + CSV/JSON export.
+    pub(crate) fn ui_results_card(&self) -> El {
+        let pal = crate::theme::palette();
+        let open = self.results_open;
+
+        let right = if let Some(state) = &self.query_state {
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!(
                         "{} column(s) · {} row(s)",
                         state.columns.len(),
                         state.rows.len()
                     ))
-                    .small()
-                    .color(crate::theme::palette().text_dim),
-                );
-                if ui.small_button("JSON").clicked() {
-                    export = Some("json");
-                }
-                if ui.small_button("CSV").clicked() {
-                    export = Some("csv");
-                }
-            }
-        });
-        if open {
-            if let Some(state) = &self.query_state {
-                let columns = state.columns.clone();
-                let rows = &state.rows;
-                ui.add_space(4.0);
-                ui_result_grid(ui, &columns, rows);
-            } else {
-                ui.label(
-                    RichText::new("Execute a query to see results")
-                        .color(crate::theme::palette().text_dim)
-                        .italics(),
-                );
-            }
-        }
-        self.results_open = open;
-        if let Some(format) = export {
-            self.export_snapshot(format);
-        }
-    }
-}
-
-/// Read-only virtualized grid for ad-hoc query results.
-fn ui_result_grid(ui: &mut egui::Ui, columns: &[String], rows: &[Vec<Option<String>>]) {
-    let mut table = TableBuilder::new(ui)
-        .striped(true)
-        .resizable(true)
-        .max_scroll_height(RESULTS_GRID_HEIGHT)
-        .cell_layout(egui::Layout::left_to_right(egui::Align::LEFT))
-        .column(TableColumn::auto());
-    for _ in columns.iter().skip(1) {
-        table = table.column(TableColumn::auto());
-    }
-    table
-        .header(24.0, |mut header| {
-            for name in columns {
-                header.col(|ui| {
-                    ui.strong(name);
-                });
-            }
-        })
-        .body(|body| {
-            body.rows(20.0, rows.len(), |mut row| {
-                let i = row.index();
-                if let Some(cells) = rows.get(i) {
-                    for cell in cells {
-                        row.col(|ui| match cell {
-                            Some(value) => {
-                                ui.label(RichText::new(value));
-                            }
-                            None => {
-                                ui.label(
-                                    RichText::new("NULL")
-                                        .color(crate::theme::palette().text_dim)
-                                        .italics(),
-                                );
-                            }
-                        });
-                    }
-                }
-            });
-        });
-}
-
-/// Extremely small SQL token-highlighter used as the editor layouter.
-const SQL_KEYWORDS: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WHERE",
-    "AND",
-    "OR",
-    "NOT",
-    "INSERT",
-    "INTO",
-    "VALUES",
-    "UPDATE",
-    "SET",
-    "DELETE",
-    "LIMIT",
-    "OFFSET",
-    "ORDER",
-    "BY",
-    "GROUP",
-    "HAVING",
-    "JOIN",
-    "LEFT",
-    "RIGHT",
-    "INNER",
-    "OUTER",
-    "FULL",
-    "CROSS",
-    "AS",
-    "ON",
-    "NULL",
-    "TRUE",
-    "FALSE",
-    "LIKE",
-    "ILIKE",
-    "IS",
-    "IN",
-    "EXISTS",
-    "CASE",
-    "WHEN",
-    "THEN",
-    "ELSE",
-    "END",
-    "CREATE",
-    "TABLE",
-    "DROP",
-    "ALTER",
-    "PRIMARY",
-    "KEY",
-    "REFERENCES",
-    "DISTINCT",
-];
-
-fn sql_layouter(ui: &egui::Ui, buffer: &dyn TextBuffer, wrap_width: f32) -> Arc<Galley> {
-    use egui::text::{LayoutJob, TextFormat};
-    use egui::Color32;
-
-    const KEYWORD: Color32 = Color32::from_rgb(0x7d, 0xc9, 0xff);
-    const STRING: Color32 = Color32::from_rgb(0x8f, 0xcf, 0x9d);
-    const NUMBER: Color32 = Color32::from_rgb(0xe0, 0xa9, 0x4b);
-    const COMMENT: Color32 = Color32::from_rgb(0x52, 0x60, 0x70);
-    const DEFAULT: Color32 = Color32::from_rgb(0xd7, 0xde, 0xe8);
-
-    let font_id = FontId::monospace(13.0);
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = wrap_width;
-
-    let is_keyword = |w: &str| {
-        SQL_KEYWORDS
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(w.trim()))
-    };
-    let is_number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit() || c == '.');
-
-    let chars: Vec<char> = buffer.as_str().chars().collect();
-    let mut i = 0;
-    let mut word = String::new();
-    let mut push = |text: &str, color: Color32| {
-        if text.is_empty() {
-            return;
-        }
-        job.append(
-            text,
-            0.0,
-            TextFormat {
-                font_id: font_id.clone(),
-                color,
-                ..Default::default()
-            },
-        );
-    };
-    macro_rules! flush_word {
-        () => {
-            if !word.is_empty() {
-                let color = if is_keyword(&word) {
-                    KEYWORD
-                } else if is_number(&word) {
-                    NUMBER
-                } else {
-                    DEFAULT
-                };
-                push(&word.clone(), color);
-                word.clear();
-            }
+                    .color(pal.text_dim),
+                )
+                .child(outline_button("btn-export-json", "JSON", true, |s| {
+                    s.export_snapshot("json");
+                }))
+                .child(outline_button("btn-export-csv", "CSV", true, |s| {
+                    s.export_snapshot("csv");
+                }))
+        } else {
+            row()
         };
-    }
 
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            '\'' => {
-                flush_word!();
-                let mut lit = String::from("'");
-                i += 1;
-                while i < chars.len() {
-                    if chars[i] == '\'' {
-                        if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                            lit.push_str("''");
-                            i += 2;
-                            continue;
-                        }
-                        lit.push('\'');
-                        i += 1;
-                        break;
-                    }
-                    lit.push(chars[i]);
-                    i += 1;
-                }
-                push(&lit, STRING);
-            }
-            '-' if i + 1 < chars.len() && chars[i + 1] == '-' => {
-                flush_word!();
-                let mut comment = String::new();
-                while i < chars.len() && chars[i] != '\n' {
-                    comment.push(chars[i]);
-                    i += 1;
-                }
-                push(&comment, COMMENT);
-            }
-            c if c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';') => {
-                flush_word!();
-                push(&c.to_string(), DEFAULT);
-                i += 1;
-            }
-            _ => {
-                word.push(c);
-                i += 1;
+        let mut card = col().gap(6.0).child(section_header(
+            "sec-results",
+            open,
+            "RESULTS",
+            |s| s.results_open = !s.results_open,
+            right,
+        ));
+
+        if open {
+            card = card.child(divider());
+            if let Some(state) = &self.query_state {
+                card = card.child(ui_result_grid(&state.columns, &state.rows));
+            } else {
+                card = card.child(text("Execute a query to see results").color(pal.text_dim));
             }
         }
+        card
     }
-    flush_word!();
+}
 
-    ui.ctx().fonts_mut(|f| f.layout_job(job))
+/// Read-only scrollable grid for ad-hoc query results.
+fn ui_result_grid(columns: &[String], rows: &[Vec<Option<String>>]) -> El {
+    let pal = crate::theme::palette();
+
+    let mut hdr = row()
+        .key("res-hdr")
+        .w_full()
+        .px(6.0)
+        .py(4.0)
+        .gap(12.0)
+        .fill(pal.raised)
+        .border(1.0, pal.grid);
+    for name in columns {
+        hdr = hdr.child(row().w(140.0).child(text(name.clone()).color(pal.text)));
+    }
+
+    let mut body = col()
+        .key("res-body")
+        .w_full()
+        .h(RESULTS_GRID_HEIGHT)
+        .scroll(ScrollSpec::default());
+    for (i, cells) in rows.iter().enumerate() {
+        let bg = if i % 2 == 1 { pal.raised } else { pal.card };
+        let mut r = row()
+            .key(format!("res-row-{i}"))
+            .w_full()
+            .px(6.0)
+            .py(3.0)
+            .gap(12.0)
+            .fill(bg);
+        for cell in cells {
+            let (label, color) = match cell {
+                Some(v) => (v.clone(), pal.text),
+                None => ("NULL".to_owned(), pal.text_dim),
+            };
+            r = r.child(row().w(140.0).child(text(label).color(color)));
+        }
+        body = body.child(r);
+    }
+
+    col().w_full().child(hdr).child(body)
 }

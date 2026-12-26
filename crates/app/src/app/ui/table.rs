@@ -1,21 +1,19 @@
-//! Table card: active table header, "+ Add", filter builder, and the
-//! virtualized data grid with per-row actions. Includes a demo grid matching
-//! the mockup when no live table is open.
+//! Table card: active table header, "+ Add", filter indicator, pagination,
+//! and a scrollable data grid with per-row actions in Rune.
 
-use egui::{Align, Layout, RichText};
-use egui_extras::{Column as TableColumn, TableBuilder};
+use rune::{El, ScrollSpec, col, row, text};
 
-use super::{outline_button, pill, primary_button};
-use crate::app::{single_pk, RecordAction, RecordPanelMode, TermdbApp};
-use termdb::db::engine::{Column, TableFilter, FILTER_OPS};
-use termdb::db::Request;
+use super::{
+    TABLE_GRID_HEIGHT, divider, outline_button, pill, primary_button, section_header,
+};
+use crate::app::{single_pk, RecordPanelMode, TableKey, TermdbApp};
+use termdb::db::engine::Column;
 
 impl TermdbApp {
-    /// The active-table card, collapsible like the other sections. Falls back
-    /// to a hint when no table is open.
-    pub(crate) fn ui_table_card(&mut self, ui: &mut egui::Ui) {
-        let mut open = self.table_open;
-        let mut add = false;
+    /// The active-table card, collapsible like the other sections.
+    pub(crate) fn ui_table_card(&self) -> El {
+        let pal = crate::theme::palette();
+        let open = self.table_open;
 
         if let Some(key) = self.table_selection.clone() {
             let (_, db, table) = &key;
@@ -26,356 +24,253 @@ impl TermdbApp {
                 .map(|o| !o.columns.is_empty())
                 .unwrap_or(false);
             let total = self.open_tables.get(&key).map(|o| o.total).unwrap_or(0);
+            let key_add = key.clone();
 
-            super::section_header(ui, &mut open, &title, |ui| {
-                if loaded {
-                    ui.label(
-                        RichText::new(format!("{total} rows"))
-                            .small()
-                            .color(crate::theme::palette().text_dim),
-                    );
-                    if ui
-                        .add(primary_button("+ Add"))
-                        .on_hover_text("Insert a new row")
-                        .clicked()
-                    {
-                        add = true;
-                    }
-                }
-            });
+            let right = if loaded {
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(text(format!("{total} rows")).color(pal.text_dim))
+                    .child(primary_button("btn-add-row", "+ Add", true, move |s| {
+                        s.open_record_panel(&key_add, RecordPanelMode::Add, None);
+                    }))
+            } else {
+                row()
+            };
 
-            if add {
-                self.open_record_panel(&key, RecordPanelMode::Add, None);
-            }
+            let mut card = col().gap(6.0).child(section_header(
+                "sec-table",
+                open,
+                title,
+                |s| s.table_open = !s.table_open,
+                right,
+            ));
+
             if open {
-                ui.separator();
-                self.ui_table_view(ui, key);
+                card = card.child(divider()).child(self.ui_table_view(&key));
             }
+            card
         } else {
-            super::section_header(ui, &mut open, "TABLE: (no table selected)", |_| {});
+            let mut card = col().gap(6.0).child(section_header(
+                "sec-table",
+                open,
+                "TABLE: (no table selected)",
+                |s| s.table_open = !s.table_open,
+                row(),
+            ));
             if open {
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("pick a table in the sidebar to browse it")
-                        .small()
-                        .color(crate::theme::palette().text_dim),
-                );
-                ui.label(
-                    RichText::new("or run an ad-hoc query in the QUERY EDITOR below")
-                        .small()
-                        .color(crate::theme::palette().text_dim),
-                );
-                ui.add_space(8.0);
+                card = card
+                    .child(divider())
+                    .child(
+                        text("pick a table in the sidebar to browse it").color(pal.text_dim),
+                    )
+                    .child(
+                        text("or run an ad-hoc query in the QUERY EDITOR below")
+                            .color(pal.text_dim),
+                    );
             }
+            card
         }
-        self.table_open = open;
     }
 
-    /// The opened table: header toolbar, filter builder, paginated grid.
-    fn ui_table_view(&mut self, ui: &mut egui::Ui, key: crate::app::TableKey) {
-        let (conn_id, database, table) = key.clone();
-        if !self.live.contains_key(&conn_id) {
-            self.table_selection = None;
-            return;
-        }
-
-        // Lazy open on first render of this table.
-        if !self.open_tables.contains_key(&key) {
-            self.open_tables.insert(
-                key.clone(),
-                crate::app::OpenTable::placeholder(self.page_size),
-            );
-            self.backend.send(Request::OpenTable {
-                conn_id,
-                database: database.clone(),
-                table: table.clone(),
-                filter: None,
-                limit: self.page_size,
-            });
-            self.push_log(format!("opening \"{database}.{table}\"…"));
-        }
-
-        let loading = self
-            .open_tables
-            .get(&key)
-            .map(|o| o.loading)
-            .unwrap_or(false);
-        let loaded = self
-            .open_tables
-            .get(&key)
-            .map(|o| !o.columns.is_empty())
-            .unwrap_or(false);
-        let page = self.open_tables.get(&key).map(|o| o.page).unwrap_or(0);
-        let total = self.open_tables.get(&key).map(|o| o.total).unwrap_or(0);
-        let pages = crate::app::total_pages(
-            total,
-            self.open_tables
-                .get(&key)
-                .map(|o| o.page_size)
-                .unwrap_or(self.page_size),
-        );
+    fn ui_table_view(&self, key: &TableKey) -> El {
+        let pal = crate::theme::palette();
+        let Some(open_tbl) = self.open_tables.get(key) else {
+            return text("loading table…").color(pal.text_dim);
+        };
+        let loading = open_tbl.loading;
+        let loaded = !open_tbl.columns.is_empty();
+        let page = open_tbl.page;
+        let total = open_tbl.total;
+        let pages = crate::app::total_pages(total, open_tbl.page_size);
         let on_last = page + 1 >= pages;
-        let prev_size = self.page_size;
 
-        // Page toolbar (right-aligned).
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if loading {
-                    ui.label(RichText::new("…").color(crate::theme::palette().text_dim));
-                }
-                ui.label(format!("{total} rows"));
-                let next =
-                    ui.add_enabled(loaded && !on_last && !loading, egui::Button::new("Next ›"));
-                if next.clicked() {
-                    self.goto_page(&key, page + 1);
-                }
-                if loaded {
-                    ui.label(format!("page {} / {}", page + 1, pages));
-                }
-                let prev =
-                    ui.add_enabled(loaded && page > 0 && !loading, egui::Button::new("‹ Prev"));
-                if prev.clicked() {
-                    self.goto_page(&key, page - 1);
-                }
-                egui::ComboBox::from_id_salt("page_size")
-                    .selected_text(format!("{} / page", self.page_size))
-                    .show_ui(ui, |ui| {
-                        for size in [25i64, 50, 100, 200] {
-                            ui.selectable_value(
-                                &mut self.page_size,
-                                size,
-                                format!("{size} / page"),
-                            );
-                        }
-                    });
-            });
-        });
-
-        // Page-size change reloads from page 0.
-        if self.page_size != prev_size && loaded {
-            if let Some(open) = self.open_tables.get_mut(&key) {
-                open.page_size = self.page_size;
-            }
-            self.goto_page(&key, 0);
-        }
+        let key_prev = key.clone();
+        let key_next = key.clone();
+        let toolbar = row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .child(self.ui_filter_bar(key))
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(text(if loading { "…" } else { "" }).color(pal.text_dim))
+                    .child(outline_button(
+                        "btn-page-prev",
+                        "‹ Prev",
+                        loaded && page > 0 && !loading,
+                        move |s| {
+                            s.goto_page(&key_prev, page - 1);
+                        },
+                    ))
+                    .child(
+                        text(if loaded {
+                            format!("page {} / {}", page + 1, pages)
+                        } else {
+                            String::new()
+                        })
+                        .color(pal.text),
+                    )
+                    .child(outline_button(
+                        "btn-page-next",
+                        "Next ›",
+                        loaded && !on_last && !loading,
+                        move |s| {
+                            s.goto_page(&key_next, page + 1);
+                        },
+                    ))
+                    .child(text(format!("{total} rows")).color(pal.text_dim)),
+            );
 
         if !loaded {
-            ui.label(
-                RichText::new("loading table…")
-                    .small()
-                    .color(crate::theme::palette().text_dim),
-            );
-            return;
+            return col()
+                .gap(6.0)
+                .child(toolbar)
+                .child(text("loading table…").color(pal.text_dim));
         }
 
-        let columns = self
-            .open_tables
-            .get(&key)
-            .map(|o| o.columns.clone())
-            .unwrap_or_default();
-        let row_count = self
-            .open_tables
-            .get(&key)
-            .map(|o| o.rows.len())
-            .unwrap_or(0);
-        let active_filter = self.open_tables.get(&key).and_then(|o| o.filter.clone());
+        col()
+            .gap(6.0)
+            .child(toolbar)
+            .child(divider())
+            .child(self.ui_table_grid(key, &open_tbl.columns, &open_tbl.rows, open_tbl.selected_row))
+    }
 
-        // Filter builder row: pill toggles the builder; active filter shows a chip.
-        let col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        if !col_names.is_empty() && !col_names.contains(&self.filter_col) {
-            self.filter_col = col_names[0].clone();
+    fn ui_filter_bar(&self, key: &TableKey) -> El {
+        let pal = crate::theme::palette();
+        let active_filter = self.open_tables.get(key).and_then(|o| o.filter.clone());
+        let mut bar = row().gap(8.0).center_y();
+        bar = bar.child(pill(
+            "btn-filter-toggle",
+            "+ Add Filter",
+            pal.blue,
+            Some(Box::new(|s: &mut TermdbApp| {
+                s.filter_open = !s.filter_open;
+            })),
+        ));
+        if let Some(f) = active_filter {
+            let key_clr = key.clone();
+            let label = format!("{} {} \"{}\"", f.column, f.op, f.value);
+            bar = bar.child(pill(
+                "btn-filter-active",
+                label,
+                pal.amber,
+                Some(Box::new(move |s: &mut TermdbApp| {
+                    s.set_filter(&key_clr, None);
+                })),
+            ));
         }
-
-        ui.horizontal(|ui| {
-            if pill(ui, "+ Add Filter", crate::theme::palette().blue).clicked() {
-                self.filter_open = !self.filter_open;
-            }
-            if let Some(f) = &active_filter {
-                if pill(
-                    ui,
-                    &format!("{} {op} \"{}\"", f.column, f.value, op = f.op),
-                    crate::theme::palette().amber,
-                )
-                .clicked()
-                {
-                    self.set_filter(&key, None);
-                }
-            }
-            if self.filter_open {
-                ui.add_space(8.0);
-                egui::ComboBox::from_id_salt("filter_col")
-                    .width(120.0)
-                    .selected_text(self.filter_col.clone())
-                    .show_ui(ui, |ui| {
-                        for c in &col_names {
-                            ui.selectable_value(&mut self.filter_col, c.clone(), c);
-                        }
-                    });
-                egui::ComboBox::from_id_salt("filter_op")
-                    .selected_text(self.filter_op.clone())
-                    .show_ui(ui, |ui| {
-                        for op in FILTER_OPS {
-                            let value = (*op).to_owned();
-                            ui.selectable_value(&mut self.filter_op, value.clone(), value);
-                        }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter_val)
-                        .hint_text("value")
-                        .desired_width(150.0),
-                );
-                if ui.add(outline_button("Apply")).clicked() && !self.filter_val.is_empty() {
-                    let filter = TableFilter {
-                        column: self.filter_col.clone(),
-                        op: self.filter_op.clone(),
-                        value: self.filter_val.clone(),
-                    };
-                    self.set_filter(&key, Some(filter));
-                }
-                if active_filter.is_some() && ui.small_button("Clear").clicked() {
-                    self.set_filter(&key, None);
-                }
-            }
-        });
-        ui.separator();
-
-        // The grid.
-        self.ui_table_grid(ui, &key, &columns, row_count, active_filter.is_some());
+        bar
     }
 
     fn ui_table_grid(
-        &mut self,
-        ui: &mut egui::Ui,
-        key: &crate::app::TableKey,
+        &self,
+        key: &TableKey,
         columns: &[Column],
-        row_count: usize,
-        _filtered: bool,
-    ) {
+        rows: &[Vec<Option<String>>],
+        selected_row: Option<usize>,
+    ) -> El {
+        let pal = crate::theme::palette();
         let has_pk = single_pk(columns).is_some();
-        let mut clicked: Option<usize> = None;
-        let mut double_clicked: Option<usize> = None;
-        let mut row_action: Option<(usize, RecordAction)> = None;
 
-        let mut table = TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .max_scroll_height(super::TABLE_GRID_HEIGHT)
-            .cell_layout(Layout::left_to_right(Align::LEFT))
-            .column(TableColumn::auto());
-        for _ in columns.iter().skip(1) {
-            table = table.column(TableColumn::auto());
+        let mut hdr = row()
+            .key("tbl-hdr")
+            .w_full()
+            .px(6.0)
+            .py(6.0)
+            .gap(12.0)
+            .fill(pal.raised)
+            .border(1.0, pal.grid);
+        for col_meta in columns {
+            let title = if col_meta.key == "PRI" {
+                format!("{} (PK)", col_meta.name)
+            } else {
+                col_meta.name.clone()
+            };
+            hdr = hdr.child(
+                col()
+                    .w(140.0)
+                    .gap(2.0)
+                    .child(text(title).color(pal.text))
+                    .child(text(col_meta.ty.clone()).color(pal.text_dim)),
+            );
         }
         if has_pk {
-            table = table.column(TableColumn::exact(130.0));
+            hdr = hdr.child(el_spacer_actions());
         }
-        table
-            .header(38.0, |mut header| {
-                for col in columns {
-                    header.col(|ui| {
-                        let title = if col.key == "PRI" {
-                            format!("{} (PK)", col.name)
-                        } else {
-                            col.name.clone()
-                        };
-                        let tooltip = format!(
-                            "Type: {}\nNull: {}\nKey: {}\nDefault: {}\nExtra: {}",
-                            col.ty,
-                            if col.nullable { "yes" } else { "no" },
-                            if col.key.is_empty() { "—" } else { &col.key },
-                            col.default.as_deref().unwrap_or("—"),
-                            if col.extra.is_empty() {
-                                "—"
-                            } else {
-                                &col.extra
-                            },
-                        );
-                        ui.vertical(|ui| {
-                            ui.strong(title);
-                            ui.label(
-                                RichText::new(&col.ty)
-                                    .small()
-                                    .color(crate::theme::palette().text_dim),
-                            );
-                        })
-                        .response
-                        .on_hover_text(tooltip);
-                    });
-                }
-                if has_pk {
-                    header.col(|_| {});
-                }
-            })
-            .body(|body| {
-                body.rows(22.0, row_count, |mut row| {
-                    let i = row.index();
-                    let selected = self
-                        .open_tables
-                        .get(key)
-                        .map(|o| o.selected_row == Some(i))
-                        .unwrap_or(false);
-                    row.set_selected(selected);
-                    if let Some(open) = self.open_tables.get(key) {
-                        if let Some(cells) = open.rows.get(i) {
-                            for cell in cells {
-                                row.col(|ui| match cell {
-                                    Some(value) => {
-                                        ui.label(RichText::new(value));
-                                    }
-                                    None => {
-                                        ui.label(
-                                            RichText::new("NULL")
-                                                .color(crate::theme::palette().text_dim)
-                                                .italics(),
-                                        );
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    if has_pk {
-                        row.col(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Edit").clicked() {
-                                    row_action = Some((i, RecordAction::Edit));
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new("Delete")
-                                            .fill(crate::theme::palette().card)
-                                            .stroke(egui::Stroke::new(
-                                                1.0,
-                                                crate::theme::palette().border_strong,
-                                            )),
-                                    )
-                                    .clicked()
-                                {
-                                    row_action = Some((i, RecordAction::Delete));
-                                }
-                            });
-                        });
-                    }
-                    if row.response().double_clicked() && has_pk {
-                        double_clicked = Some(i);
-                    } else if row.response().clicked() {
-                        clicked = Some(i);
-                    }
-                });
-            });
 
-        if let Some(i) = clicked {
-            self.select_table_row(key, i);
-        }
-        if let Some(i) = double_clicked {
-            self.open_record_panel(key, RecordPanelMode::Edit, Some(i));
-        }
-        if let Some((i, action)) = row_action {
-            match action {
-                RecordAction::Edit => self.open_record_panel(key, RecordPanelMode::Edit, Some(i)),
-                RecordAction::Delete => {
-                    self.request_delete_row(key, i);
-                }
+        let mut body = col()
+            .key("tbl-body")
+            .w_full()
+            .h(TABLE_GRID_HEIGHT)
+            .scroll(ScrollSpec::default());
+
+        for (i, cells) in rows.iter().enumerate() {
+            let bg = if selected_row == Some(i) {
+                pal.blue_soft
+            } else if i % 2 == 1 {
+                pal.raised
+            } else {
+                pal.card
+            };
+            let key_sel = key.clone();
+            let key_edit = key.clone();
+            let key_del = key.clone();
+
+            let mut r = row()
+                .key(format!("tbl-row-{i}"))
+                .w_full()
+                .px(6.0)
+                .py(4.0)
+                .gap(12.0)
+                .center_y()
+                .fill(bg)
+                .hover(pal.hover)
+                .on_press(move |s: &mut TermdbApp| {
+                    s.select_table_row(&key_sel, i);
+                });
+
+            for cell in cells {
+                let (label, color) = match cell {
+                    Some(v) => (v.clone(), pal.text),
+                    None => ("NULL".to_owned(), pal.text_dim),
+                };
+                r = r.child(row().w(140.0).child(text(label).color(color)));
             }
+
+            if has_pk {
+                r = r.child(
+                    row()
+                        .w(130.0)
+                        .gap(6.0)
+                        .child(outline_button(
+                            format!("row-edit-{i}"),
+                            "Edit",
+                            true,
+                            move |s| {
+                                s.open_record_panel(&key_edit, RecordPanelMode::Edit, Some(i));
+                            },
+                        ))
+                        .child(outline_button(
+                            format!("row-del-{i}"),
+                            "Delete",
+                            true,
+                            move |s| {
+                                s.request_delete_row(&key_del, i);
+                            },
+                        )),
+                );
+            }
+
+            body = body.child(r);
         }
+
+        col().w_full().child(hdr).child(body)
     }
+}
+
+fn el_spacer_actions() -> El {
+    row().w(130.0)
 }
