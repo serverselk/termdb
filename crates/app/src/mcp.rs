@@ -342,6 +342,14 @@ pub fn serve_tcp(addr: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Truncate SQL text for audit logging on a UTF-8 char boundary.
+fn truncate_sql(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+        None => s.to_owned(),
+    }
+}
+
 /// Process newline-delimited JSON-RPC 2.0 requests from any buffered reader.
 pub fn serve_stream<R: BufRead, W: Write>(reader: R, writer: &mut W) -> io::Result<()> {
     let audit_path = ConfigStore::default_path()
@@ -368,13 +376,7 @@ pub fn serve_stream<R: BufRead, W: Write>(reader: R, writer: &mut W) -> io::Resu
                     let sql = args
                         .and_then(|a| a.get("sql"))
                         .and_then(|v| v.as_str())
-                        .map(|s| {
-                            if s.len() > 256 {
-                                format!("{}…", &s[..256])
-                            } else {
-                                s.to_owned()
-                            }
-                        });
+                        .map(|s| truncate_sql(s, 256));
                     let read_only = args
                         .and_then(|a| a.get("read_only"))
                         .and_then(|v| v.as_bool())
@@ -579,5 +581,14 @@ mod tests {
     fn serve_tcp_rejects_non_loopback_address() {
         let err = serve_tcp("0.0.0.0:0").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn truncate_sql_handles_multibyte_utf8() {
+        let sql = format!("SELECT '{}'", "é".repeat(300));
+        let truncated = truncate_sql(&sql, 256);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), 257);
+        assert_eq!(truncate_sql("SELECT 1", 256), "SELECT 1");
     }
 }
