@@ -29,6 +29,32 @@ fn parse_timeout_secs(raw: Option<&str>) -> u64 {
         .unwrap_or(DEFAULT_TCP_READ_TIMEOUT_SECS)
 }
 
+/// Constant-time token comparison to avoid timing side channels.
+fn token_matches(expected: &str, provided: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = provided.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Check optional `TERMDB_MCP_TOKEN` auth for `tools/call` requests.
+fn check_auth(params: &Value, expected_token: Option<&str>) -> bool {
+    let Some(expected) = expected_token.filter(|t| !t.is_empty()) else {
+        return true;
+    };
+    params
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(|provided| token_matches(expected, provided))
+        .unwrap_or(false)
+}
+
 /// Compute effective `read_only` state, honoring `TERMDB_MCP_READ_ONLY=1|true|yes`.
 fn effective_read_only(client_read_only: bool) -> bool {
     let server_forces_ro = std::env::var("TERMDB_MCP_READ_ONLY")
@@ -226,7 +252,13 @@ pub fn handle_request(req: &RpcRequest) -> RpcResponse {
             }),
         ),
         "tools/list" => RpcResponse::ok(req.id.clone(), json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tool_call(&req.id, &req.params),
+        "tools/call" => {
+            let expected = std::env::var("TERMDB_MCP_TOKEN").ok();
+            if !check_auth(&req.params, expected.as_deref()) {
+                return RpcResponse::err(req.id.clone(), -32002, "unauthorized: invalid or missing MCP token");
+            }
+            handle_tool_call(&req.id, &req.params)
+        }
         "ping" => RpcResponse::ok(req.id.clone(), json!({})),
         other => RpcResponse::err(
             req.id.clone(),
@@ -657,5 +689,14 @@ mod tests {
         std::env::remove_var("TERMDB_MCP_READ_ONLY");
         assert!(effective_read_only(true));
         assert!(!effective_read_only(false));
+    }
+
+    #[test]
+    fn check_auth_enforces_token_when_configured() {
+        assert!(check_auth(&json!({}), None));
+        assert!(check_auth(&json!({}), Some("")));
+        assert!(!check_auth(&json!({}), Some("secret")));
+        assert!(!check_auth(&json!({"token": "wrong"}), Some("secret")));
+        assert!(check_auth(&json!({"token": "secret"}), Some("secret")));
     }
 }
