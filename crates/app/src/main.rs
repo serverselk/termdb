@@ -13,6 +13,17 @@ use rune::{AppSpec, Tx};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--mcp-tcp") {
+        let addr = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("127.0.0.1:7777");
+        if let Err(e) = termdb::mcp::serve_tcp(addr) {
+            eprintln!("mcp tcp server error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--mcp") {
         if let Err(e) = termdb::mcp::serve_stdio() {
             eprintln!("mcp server error: {e}");

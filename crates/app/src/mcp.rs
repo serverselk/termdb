@@ -293,19 +293,66 @@ fn handle_tool_call(id: &Value, params: &Value) -> RpcResponse {
 pub fn serve_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
+    serve_stream(stdin.lock(), &mut stdout)
+}
+
+/// Run the MCP server on a loopback TCP address (e.g. `127.0.0.1:7777`).
+pub fn serve_tcp(addr: &str) -> io::Result<()> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    for stream in listener.incoming() {
+        let stream = stream?;
+        let reader = io::BufReader::new(stream.try_clone()?);
+        let mut writer = stream;
+        let _ = serve_stream(reader, &mut writer);
+    }
+    Ok(())
+}
+
+/// Process newline-delimited JSON-RPC 2.0 requests from any buffered reader.
+pub fn serve_stream<R: BufRead, W: Write>(reader: R, writer: &mut W) -> io::Result<()> {
+    let audit_path = ConfigStore::default_path()
+        .parent()
+        .map(|p| p.join("mcp-audit.jsonl"))
+        .unwrap_or_else(|| std::path::PathBuf::from("mcp-audit.jsonl"));
+
+    for line in reader.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let resp = match serde_json::from_str::<RpcRequest>(&line) {
-            Ok(req) => handle_request(&req),
+            Ok(req) => {
+                let r = handle_request(&req);
+                if req.method == "tools/call" {
+                    let tool = req
+                        .params
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let args = req.params.get("arguments");
+                    let conn_id = args.and_then(|a| a.get("conn_id")).and_then(|v| v.as_i64());
+                    let sql = args
+                        .and_then(|a| a.get("sql"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let read_only = args
+                        .and_then(|a| a.get("read_only"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let status = if r.error.is_some() { "error" } else { "ok" };
+                    let _ = append_audit_log(
+                        &audit_path,
+                        &AuditEntry::new(tool, conn_id, sql, read_only, status),
+                    );
+                }
+                r
+            }
             Err(e) => RpcResponse::err(Value::Null, -32700, format!("parse error: {e}")),
         };
         let encoded = serde_json::to_string(&resp)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        writeln!(stdout, "{encoded}")?;
-        stdout.flush()?;
+        writeln!(writer, "{encoded}")?;
+        writer.flush()?;
     }
     Ok(())
 }
