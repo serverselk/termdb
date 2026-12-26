@@ -52,6 +52,7 @@ struct OpenTable {
 }
 
 impl OpenTable {
+    #[allow(dead_code)]
     fn placeholder(page_size: i64) -> Self {
         Self {
             columns: Vec::new(),
@@ -91,6 +92,7 @@ struct QueryState {
     rows: Vec<Vec<Option<String>>>,
 }
 
+#[allow(dead_code)]
 enum RecordAction {
     Edit,
     Delete,
@@ -192,11 +194,13 @@ fn auto_increment_col(col: &Column) -> bool {
 }
 
 /// Boolean-ish columns get a checkbox.
+#[allow(dead_code)]
 fn is_bool_col(col: &Column) -> bool {
     col.ty.to_lowercase().contains("bool")
 }
 
 /// Text/blob/json-ish columns get a textarea; everything else a singleline.
+#[allow(dead_code)]
 fn is_complex_col(col: &Column) -> bool {
     const SIMPLE: &[&str] = &[
         "varchar",
@@ -265,8 +269,11 @@ pub struct TermdbApp {
     /// Previous runs, newest first.
     history: Vec<HistoryEntry>,
     /// WHERE-builder state.
+    #[allow(dead_code)]
     filter_col: String,
+    #[allow(dead_code)]
     filter_op: String,
+    #[allow(dead_code)]
     filter_val: String,
     /// Whether the "+ Add Filter" builder row is visible.
     filter_open: bool,
