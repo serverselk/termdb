@@ -18,6 +18,13 @@ pub const DEFAULT_ROW_LIMIT: usize = 100;
 /// Default per-query execution timeout for agent calls (in milliseconds).
 pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 15_000;
 
+/// Maximum concurrent TCP client connections accepted by `serve_tcp`.
+pub const MAX_TCP_CONNECTIONS: usize = 32;
+
+/// Default idle read timeout for TCP clients (5 minutes; configurable via
+/// `TERMDB_MCP_READ_TIMEOUT_SECS`).
+pub const DEFAULT_TCP_READ_TIMEOUT_SECS: u64 = 300;
+
 /// Incoming JSON-RPC 2.0 request.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RpcRequest {
@@ -96,6 +103,11 @@ pub fn append_audit_log(path: &Path, entry: &AuditEntry) -> io::Result<()> {
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
     let line = serde_json::to_string(entry)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     writeln!(file, "{line}")
@@ -249,10 +261,14 @@ fn handle_tool_call(id: &Value, params: &Value) -> RpcResponse {
         }
         "query" | "explain_query" => {
             let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
-            let read_only = args
+            let client_read_only = args
                 .get("read_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let server_forces_ro = std::env::var("TERMDB_MCP_READ_ONLY")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            let read_only = client_read_only || server_forces_ro;
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
@@ -303,8 +319,13 @@ pub fn serve_stdio() -> io::Result<()> {
 
 /// Run the MCP server on a loopback TCP address (e.g. `127.0.0.1:7777`).
 ///
-/// Rejects non-loopback addresses so the server is never exposed to the network.
+/// Rejects non-loopback addresses, caps concurrent clients at
+/// [`MAX_TCP_CONNECTIONS`], and configures a read timeout via
+/// `TERMDB_MCP_READ_TIMEOUT_SECS` (default 300s).
 pub fn serve_tcp(addr: &str) -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     let parsed: std::net::SocketAddr = addr
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid addr: {e}")))?;
@@ -314,6 +335,12 @@ pub fn serve_tcp(addr: &str) -> io::Result<()> {
             format!("refusing to bind non-loopback address {parsed}"),
         ));
     }
+    let timeout_secs = std::env::var("TERMDB_MCP_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_TCP_READ_TIMEOUT_SECS);
+    let active = Arc::new(AtomicUsize::new(0));
     let listener = std::net::TcpListener::bind(parsed)?;
     for incoming in listener.incoming() {
         let stream = match incoming {
@@ -323,7 +350,11 @@ pub fn serve_tcp(addr: &str) -> io::Result<()> {
                 continue;
             }
         };
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+        if active.load(Ordering::Relaxed) >= MAX_TCP_CONNECTIONS {
+            eprintln!("mcp tcp connection limit ({MAX_TCP_CONNECTIONS}) reached; dropping client");
+            continue;
+        }
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs)));
         let cloned = match stream.try_clone() {
             Ok(c) => c,
             Err(e) => {
@@ -331,12 +362,15 @@ pub fn serve_tcp(addr: &str) -> io::Result<()> {
                 continue;
             }
         };
+        let active_clone = Arc::clone(&active);
+        active_clone.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             let reader = io::BufReader::new(cloned);
             let mut writer = stream;
             if let Err(e) = serve_stream(reader, &mut writer) {
                 eprintln!("mcp tcp client error: {e}");
             }
+            active_clone.fetch_sub(1, Ordering::Relaxed);
         });
     }
     Ok(())
