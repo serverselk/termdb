@@ -21,6 +21,22 @@ pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 15_000;
 /// Maximum concurrent TCP client connections accepted by `serve_tcp`.
 pub const MAX_TCP_CONNECTIONS: usize = 32;
 
+/// Parse a timeout override value in seconds, falling back to
+/// [`DEFAULT_TCP_READ_TIMEOUT_SECS`] when absent, zero, or invalid.
+fn parse_timeout_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_TCP_READ_TIMEOUT_SECS)
+}
+
+/// Compute effective `read_only` state, honoring `TERMDB_MCP_READ_ONLY=1|true|yes`.
+fn effective_read_only(client_read_only: bool) -> bool {
+    let server_forces_ro = std::env::var("TERMDB_MCP_READ_ONLY")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    client_read_only || server_forces_ro
+}
+
 /// Default idle read timeout for TCP clients (5 minutes; configurable via
 /// `TERMDB_MCP_READ_TIMEOUT_SECS`).
 pub const DEFAULT_TCP_READ_TIMEOUT_SECS: u64 = 300;
@@ -265,10 +281,7 @@ fn handle_tool_call(id: &Value, params: &Value) -> RpcResponse {
                 .get("read_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let server_forces_ro = std::env::var("TERMDB_MCP_READ_ONLY")
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false);
-            let read_only = client_read_only || server_forces_ro;
+            let read_only = effective_read_only(client_read_only);
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
@@ -335,12 +348,16 @@ pub fn serve_tcp(addr: &str) -> io::Result<()> {
             format!("refusing to bind non-loopback address {parsed}"),
         ));
     }
-    let timeout_secs = std::env::var("TERMDB_MCP_READ_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_TCP_READ_TIMEOUT_SECS);
+    let timeout_secs = parse_timeout_secs(
+        std::env::var("TERMDB_MCP_READ_TIMEOUT_SECS").ok().as_deref(),
+    );
     let active = Arc::new(AtomicUsize::new(0));
+    struct ConnGuard(Arc<AtomicUsize>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
     let listener = std::net::TcpListener::bind(parsed)?;
     for incoming in listener.incoming() {
         let stream = match incoming {
@@ -365,12 +382,12 @@ pub fn serve_tcp(addr: &str) -> io::Result<()> {
         let active_clone = Arc::clone(&active);
         active_clone.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
+            let _guard = ConnGuard(active_clone);
             let reader = io::BufReader::new(cloned);
             let mut writer = stream;
             if let Err(e) = serve_stream(reader, &mut writer) {
                 eprintln!("mcp tcp client error: {e}");
             }
-            active_clone.fetch_sub(1, Ordering::Relaxed);
         });
     }
     Ok(())
@@ -411,10 +428,11 @@ pub fn serve_stream<R: BufRead, W: Write>(reader: R, writer: &mut W) -> io::Resu
                         .and_then(|a| a.get("sql"))
                         .and_then(|v| v.as_str())
                         .map(|s| truncate_sql(s, 256));
-                    let read_only = args
+                    let client_read_only = args
                         .and_then(|a| a.get("read_only"))
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
+                    let read_only = effective_read_only(client_read_only);
                     let status = if r.error.is_some() { "error" } else { "ok" };
                     if let Err(e) = append_audit_log(
                         &audit_path,
@@ -624,5 +642,20 @@ mod tests {
         assert!(truncated.ends_with('…'));
         assert_eq!(truncated.chars().count(), 257);
         assert_eq!(truncate_sql("SELECT 1", 256), "SELECT 1");
+    }
+
+    #[test]
+    fn parse_timeout_secs_handles_valid_zero_and_invalid() {
+        assert_eq!(parse_timeout_secs(Some("45")), 45);
+        assert_eq!(parse_timeout_secs(Some("0")), DEFAULT_TCP_READ_TIMEOUT_SECS);
+        assert_eq!(parse_timeout_secs(Some("abc")), DEFAULT_TCP_READ_TIMEOUT_SECS);
+        assert_eq!(parse_timeout_secs(None), DEFAULT_TCP_READ_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn effective_read_only_defaults_to_client_flag() {
+        std::env::remove_var("TERMDB_MCP_READ_ONLY");
+        assert!(effective_read_only(true));
+        assert!(!effective_read_only(false));
     }
 }
