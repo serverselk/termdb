@@ -5,9 +5,9 @@
 //! editor, queries) that mutate it.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use egui::RichText;
+use rune::{Color, Cx, El, ScrollSpec, col, row, text};
 use termdb::db::engine::{Column, TableFilter};
 use termdb::db::{Backend, Event, Request};
 use termdb_core::{ConfigStore, ConnectionConfig, Engine, HistoryEntry, VaultKind};
@@ -52,6 +52,7 @@ struct OpenTable {
 }
 
 impl OpenTable {
+    #[allow(dead_code)]
     fn placeholder(page_size: i64) -> Self {
         Self {
             columns: Vec::new(),
@@ -91,6 +92,7 @@ struct QueryState {
     rows: Vec<Vec<Option<String>>>,
 }
 
+#[allow(dead_code)]
 enum RecordAction {
     Edit,
     Delete,
@@ -192,11 +194,13 @@ fn auto_increment_col(col: &Column) -> bool {
 }
 
 /// Boolean-ish columns get a checkbox.
+#[allow(dead_code)]
 fn is_bool_col(col: &Column) -> bool {
     col.ty.to_lowercase().contains("bool")
 }
 
 /// Text/blob/json-ish columns get a textarea; everything else a singleline.
+#[allow(dead_code)]
 fn is_complex_col(col: &Column) -> bool {
     const SIMPLE: &[&str] = &[
         "varchar",
@@ -265,8 +269,11 @@ pub struct TermdbApp {
     /// Previous runs, newest first.
     history: Vec<HistoryEntry>,
     /// WHERE-builder state.
+    #[allow(dead_code)]
     filter_col: String,
+    #[allow(dead_code)]
     filter_op: String,
+    #[allow(dead_code)]
     filter_val: String,
     /// Whether the "+ Add Filter" builder row is visible.
     filter_open: bool,
@@ -283,7 +290,8 @@ pub struct TermdbApp {
 }
 
 impl TermdbApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>, backend: Backend) -> Self {
+    pub fn new() -> Self {
+        let backend = Backend::spawn();
         let started = Instant::now();
 
         // One-time local read on the UI thread (our own tiny sqlite file).
@@ -744,149 +752,118 @@ impl TermdbApp {
         });
     }
 
-    /// The right-side record panel window (add/edit a row).
-    fn ui_record_panel(&mut self, ctx: &egui::Context) {
-        let Some(mut panel) = self.record_panel.take() else {
-            return;
-        };
+    /// The record panel modal overlay (add/edit a row).
+    pub(crate) fn ui_record_panel(&self) -> Option<El> {
+        let panel = self.record_panel.as_ref()?;
+        let pal = crate::theme::palette();
         let columns = self
             .open_tables
             .get(&panel.key)
-            .map(|o| o.columns.clone())
-            .unwrap_or_default();
+            .map(|o| o.columns.as_slice())
+            .unwrap_or(&[]);
         let title = match panel.mode {
             RecordPanelMode::Add => "Add New Record",
             RecordPanelMode::Edit => "Edit Record",
         };
-        let mut fields = std::mem::take(&mut panel.fields);
-        let mut save = false;
-        let mut close = false;
-        let pal = crate::theme::palette();
 
-        let modal = egui::Modal::new(egui::Id::new("termdb_record_panel_modal")).show(ctx, |ui| {
-            egui::Frame::default()
-                .fill(pal.card)
-                .stroke(egui::Stroke::new(1.0, pal.border_strong))
-                .corner_radius(0)
-                .inner_margin(egui::Margin::symmetric(16, 12))
-                .show(ui, |ui| {
-                    ui.set_min_width(400.0);
-                    ui.horizontal(|ui| {
-                        ui.heading(RichText::new(title).monospace());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new("×")
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .stroke(egui::Stroke::NONE),
-                                )
-                                .on_hover_text("Close")
-                                .clicked()
-                            {
-                                close = true;
-                            }
-                        });
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .max_height(420.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            egui::Grid::new("record_panel_fields")
-                                .num_columns(2)
-                                .spacing([12.0, 8.0])
-                                .show(ui, |ui| {
-                                    for (i, col) in columns.iter().enumerate() {
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(&col.name);
-                                                if col.key == "PRI" {
-                                                    ui.label(
-                                                        RichText::new("PK")
-                                                            .small()
-                                                            .color(pal.amber),
-                                                    );
-                                                }
-                                                if auto_increment_col(col) {
-                                                    ui.label(
-                                                        RichText::new("AI")
-                                                            .small()
-                                                            .color(pal.green),
-                                                    );
-                                                }
-                                                if !col.nullable {
-                                                    ui.label(
-                                                        RichText::new("*").small().color(pal.red),
-                                                    );
-                                                }
-                                            });
-                                        });
-                                        let disabled = auto_increment_col(col);
-                                        let Some(field) = fields.get_mut(i) else {
-                                            ui.end_row();
-                                            continue;
-                                        };
-                                        if is_bool_col(col) {
-                                            let mut value = field != "false" && !field.is_empty();
-                                            let resp = ui.add_enabled(
-                                                !disabled,
-                                                egui::Checkbox::without_text(&mut value),
-                                            );
-                                            if resp.changed() {
-                                                *field = value.to_string();
-                                            }
-                                        } else if is_complex_col(col) {
-                                            ui.add_enabled(
-                                                !disabled,
-                                                egui::TextEdit::multiline(field).desired_rows(4),
-                                            );
-                                        } else {
-                                            ui.add_enabled(
-                                                !disabled,
-                                                egui::TextEdit::singleline(field)
-                                                    .desired_width(240.0),
-                                            );
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Save").strong().color(egui::Color32::WHITE),
-                                    )
-                                    .fill(pal.blue)
-                                    .stroke(egui::Stroke::new(1.0, pal.blue_dark)),
-                                )
-                                .clicked()
-                            {
-                                save = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new("Cancel")
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .stroke(egui::Stroke::new(1.0, pal.border_strong)),
-                                )
-                                .clicked()
-                            {
-                                close = true;
-                            }
-                        });
-                    });
-                });
-        });
+        let mut list = col()
+            .key("record-fields")
+            .w_full()
+            .h(360.0)
+            .gap(8.0)
+            .scroll(ScrollSpec::default());
 
-        if modal.should_close() {
-            close = true;
+        for (i, c) in columns.iter().enumerate() {
+            let val = panel.fields.get(i).cloned().unwrap_or_default();
+            let mut tags = row().gap(4.0).center_y().child(text(c.name.clone()).color(pal.text));
+            if c.key == "PRI" {
+                tags = tags.child(text("PK").color(pal.amber));
+            }
+            if auto_increment_col(c) {
+                tags = tags.child(text("AI").color(pal.green));
+            }
+            if !c.nullable {
+                tags = tags.child(text("*").color(pal.red));
+            }
+            list = list.child(
+                row()
+                    .key(format!("rec-f-{i}"))
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(12.0)
+                    .child(tags)
+                    .child(
+                        row()
+                            .w(240.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(pal.raised)
+                            .border(1.0, pal.border_strong)
+                            .child(
+                                text(if val.is_empty() { "NULL" } else { &val }).color(
+                                    if val.is_empty() {
+                                        pal.text_dim
+                                    } else {
+                                        pal.text
+                                    },
+                                ),
+                            ),
+                    ),
+            );
         }
+
+        let modal = col()
+            .key("record-modal")
+            .w(460.0)
+            .padding(16.0)
+            .gap(10.0)
+            .fill(pal.card)
+            .border(1.0, pal.border_strong)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(text(title).color(pal.text))
+                    .child(ui::icon_button("btn-rec-x", "×", |s| {
+                        s.record_panel = None;
+                    })),
+            )
+            .child(ui::divider())
+            .child(list)
+            .child(ui::divider())
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(ui::outline_button("btn-rec-cancel", "Cancel", true, |s| {
+                        s.record_panel = None;
+                    }))
+                    .child(ui::primary_button("btn-rec-save", "Save", true, |s| {
+                        s.save_record_panel();
+                    })),
+            );
+
+        Some(
+            col()
+                .key("record-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .fill(pal.bg.alpha(0.75))
+                .child(modal),
+        )
+    }
+
+    fn save_record_panel(&mut self) {
+        let Some(panel) = self.record_panel.take() else {
+            return;
+        };
+        let save = true;
+        let close = false;
         if !close {
-            panel.fields = fields;
             if save {
                 self.submit_record_panel(&panel);
             }
@@ -967,60 +944,60 @@ impl TermdbApp {
     }
 
     /// Center-modal confirming the pending destructive action.
-    fn ui_confirm_dialog(&mut self, ctx: &egui::Context) {
+    pub(crate) fn ui_confirm_dialog(&self) -> Option<El> {
+        let dialog = self.confirm.as_ref()?;
+        let pal = crate::theme::palette();
+        let modal = col()
+            .key("confirm-modal")
+            .w(400.0)
+            .padding(16.0)
+            .gap(10.0)
+            .fill(pal.card)
+            .border(1.0, pal.border_strong)
+            .child(text(dialog.title.clone()).color(pal.text))
+            .child(text(dialog.message.clone()).color(pal.text_dim))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(ui::outline_button("btn-confirm-cancel", "Cancel", true, |s| {
+                        s.confirm = None;
+                    }))
+                    .child(
+                        row()
+                            .key("btn-confirm-delete")
+                            .px(12.0)
+                            .py(5.0)
+                            .center()
+                            .fill(pal.red)
+                            .border(1.0, pal.red_dark)
+                            .hover(pal.red_dark)
+                            .focusable(true)
+                            .on_press(|s: &mut TermdbApp| {
+                                s.execute_confirm();
+                            })
+                            .child(text("Delete").color(Color::srgb(0xffffff))),
+                    ),
+            );
+
+        Some(
+            col()
+                .key("confirm-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .fill(pal.bg.alpha(0.75))
+                .child(modal),
+        )
+    }
+
+    fn execute_confirm(&mut self) {
         let Some(dialog) = self.confirm.take() else {
             return;
         };
-        let mut confirmed = false;
-        let mut closed = false;
-        let pal = crate::theme::palette();
-
-        let modal = egui::Modal::new(egui::Id::new("termdb_confirm_modal")).show(ctx, |ui| {
-            egui::Frame::default()
-                .fill(pal.card)
-                .stroke(egui::Stroke::new(1.0, pal.border_strong))
-                .corner_radius(0)
-                .inner_margin(egui::Margin::symmetric(16, 12))
-                .show(ui, |ui| {
-                    ui.set_min_width(360.0);
-                    ui.heading(RichText::new(&dialog.title).monospace());
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&dialog.message).color(pal.text_dim));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Delete")
-                                            .strong()
-                                            .color(egui::Color32::WHITE),
-                                    )
-                                    .fill(pal.red)
-                                    .stroke(egui::Stroke::new(1.0, pal.red_dark)),
-                                )
-                                .clicked()
-                            {
-                                confirmed = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new("Cancel")
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .stroke(egui::Stroke::new(1.0, pal.border_strong)),
-                                )
-                                .clicked()
-                            {
-                                closed = true;
-                            }
-                        });
-                    });
-                });
-        });
-
-        if modal.should_close() {
-            closed = true;
-        }
+        let confirmed = true;
+        let closed = false;
         if confirmed {
             match dialog.action {
                 ConfirmAction::DeleteRow { key, row } => {
@@ -1119,38 +1096,100 @@ fn total_pages(total: i64, page_size: i64) -> i64 {
     }
 }
 
-impl eframe::App for TermdbApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-
-        // Always wake up promptly so late-arriving async events render even
-        // without user input.
-        ctx.request_repaint_after(Duration::from_millis(250));
-
+impl TermdbApp {
+    pub fn poll(&mut self) -> bool {
+        let before_log = self.log.len();
         self.drain_events();
+        let theme_changed = self.theme_watcher.refresh();
+        theme_changed || self.log.len() != before_log
+    }
+}
 
-        // Follow the Omarchy theme (cheap; no-ops off Linux without Omarchy).
-        self.theme_watcher.refresh(&ctx);
+pub fn view(app: &TermdbApp, cx: &mut Cx<TermdbApp>) -> El {
+    let pal = crate::theme::palette();
+    let body = row()
+        .key("body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(sidebar::ui_sidebar(app))
+        .child(workspace(app, cx));
 
-        // Top header bar, fixed-width sidebar, then the workspace cards.
-        ui::header::ui_header_bar(self, ui);
-        ui::sidebar::ui_sidebar(self, ui);
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(pal.bg)
+        .child(header::ui_header_bar(app))
+        .child(body);
 
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::default()
-                    .fill(crate::theme::palette().bg)
-                    .inner_margin(egui::Margin::symmetric(12, 12)),
-            )
-            .show(ui, |ui| {
-                workspace(self, ui);
-            });
+    if let Some(overlay) = header::ui_settings_window(app) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = header::ui_logs_window(app) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = sidebar::ui_new_connection_window(app) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = app.ui_confirm_dialog() {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = app.ui_record_panel() {
+        root = root.child(overlay);
+    }
+    root
+}
 
-        // Floating overlays (drawn last so they sit above everything).
-        header::ui_settings_window(self, &ctx);
-        header::ui_logs_window(self, &ctx);
-        sidebar::ui_new_connection_window(self, &ctx);
-        self.ui_confirm_dialog(&ctx);
-        self.ui_record_panel(&ctx);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn headless_layout_renders_core_chrome() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(TermdbApp::new(), view, (1200.0, 800.0), env);
+        rt.frame(0.0);
+
+        assert!(rt.find("header").is_some(), "header should be rendered");
+        assert!(rt.find("sidebar").is_some(), "sidebar should be rendered");
+        assert!(
+            rt.find("workspace").is_some(),
+            "workspace should be rendered"
+        );
+        assert!(
+            rt.find("btn-new-conn").is_some(),
+            "+ NEW CONNECTION button should exist"
+        );
+        assert!(
+            rt.find("btn-settings").is_some(),
+            "settings button should exist"
+        );
+    }
+
+    #[test]
+    fn headless_clicking_settings_opens_modal() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(TermdbApp::new(), view, (1200.0, 800.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("settings-modal").is_none());
+
+        let (x, y) = rt.find("btn-settings").expect("settings button exists");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.show_settings, "show_settings should flip true");
+        assert!(
+            rt.find("settings-modal").is_some(),
+            "settings modal should render"
+        );
     }
 }

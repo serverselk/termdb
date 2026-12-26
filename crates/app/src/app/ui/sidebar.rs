@@ -1,362 +1,406 @@
-//! Left sidebar: connections list, database/table tree, bottom disconnect
-//! dock, and the new-connection modal (opened from the header).
+//! Left sidebar: connections list, favorites, database/table tree, bottom
+//! MCP dock, and the new-connection modal (opened from the header).
 
-use egui::RichText;
+use rune::{El, ScrollSpec, col, row, text};
 
-use super::{ghost_button, icon_button, pill, primary_button, status_dot};
-use crate::app::TermdbApp;
+use super::{divider, ghost_button, icon_button, outline_button, pill, primary_button, status_dot};
+use crate::app::{TableKey, TermdbApp};
 use termdb::db::Request;
 use termdb_core::Engine;
 
-type TableKey = crate::app::TableKey;
-
-pub(crate) fn ui_sidebar(app: &mut TermdbApp, root: &mut egui::Ui) {
+pub(crate) fn ui_sidebar(app: &TermdbApp) -> El {
     let pal = crate::theme::palette();
-    egui::Panel::left("sidebar")
-        .resizable(false)
-        .exact_size(264.0)
-        .show(root, |ui| {
-            // Scrollable connection + database lists (top).
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("CONNECTIONS")
-                            .small()
-                            .strong()
-                            .color(pal.text_dim),
-                    );
-                    app.ui_connection_list(ui);
-                    ui.add_space(16.0);
-                    app.ui_favorites_section(ui);
-                    if app.favorites.is_empty() {
-                        ui.add_space(16.0);
-                    } else {
-                        ui.add_space(10.0);
-                    }
-                    ui.label(
-                        RichText::new("DATABASES")
-                            .small()
-                            .strong()
-                            .color(pal.text_dim),
-                    );
-                    app.ui_database_tree(ui);
-                    ui.add_space(8.0);
-                });
 
-            // Bottom dock: MCP server status.
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                pill(ui, "MCP: Stopped", pal.text_dim);
-                ui.add_space(6.0);
-            });
-        });
-}
-
-impl TermdbApp {
-    /// One row per saved connection: status light + name + close button.
-    fn ui_connection_list(&mut self, ui: &mut egui::Ui) {
-        let pal = crate::theme::palette();
-        if self.connections.is_empty() {
-            ui.label(
-                RichText::new("no saved connections")
-                    .small()
-                    .color(pal.text_dim),
-            );
-            ui.label(
-                RichText::new("use \"+ NEW CONNECTION\" in the header")
-                    .small()
-                    .color(pal.text_dim),
-            );
-            return;
-        }
-        let ids: Vec<i64> = self.connections.iter().filter_map(|c| c.id).collect();
-        for id in ids {
-            let Some(cfg) = self.connections.iter().find(|c| c.id == Some(id)) else {
-                continue;
-            };
-            let connected = self.live.contains_key(&id);
-            let connecting = self.live.get(&id).map(|l| l.connecting).unwrap_or(false);
-            let selected = self.selected_id == Some(id);
-            let name = cfg.name.clone();
-
-            let mut select = false;
-            let mut close = false;
-            let mut delete = false;
-            ui.horizontal(|ui| {
-                let color = if connecting {
-                    pal.amber
-                } else if connected {
-                    pal.green
-                } else {
-                    pal.border_strong
-                };
-                status_dot(ui, color);
-                let label = ui.selectable_label(selected, &name);
-                if label.clicked() {
-                    select = true;
-                }
-                if connected
-                    && ui
-                        .add(icon_button("×"))
-                        .on_hover_text("Disconnect")
-                        .clicked()
-                {
-                    close = true;
-                }
-                if ui
-                    .add(icon_button("🗑"))
-                    .on_hover_text("Remove connection")
-                    .clicked()
-                {
-                    delete = true;
-                }
-            });
-
-            if select {
-                self.selected_id = Some(id);
-                if !connected && !connecting {
-                    self.connect_to(id);
-                }
-            }
-            if close {
-                self.backend.send(Request::Disconnect { conn_id: id });
-            }
-            if delete {
-                self.request_delete_connection(id, &name);
-            }
-        }
-    }
-
-    /// Favorite (starred) tables, surfaced at the top of the sidebar.
-    fn ui_favorites_section(&mut self, ui: &mut egui::Ui) {
-        let pal = crate::theme::palette();
-        ui.label(
-            RichText::new("FAVORITES")
-                .small()
-                .strong()
-                .color(pal.text_dim),
+    let scroll_body = col()
+        .key("sidebar-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(10.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("CONNECTIONS").color(pal.text_dim))
+                .child(ui_connection_list(app)),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("FAVORITES").color(pal.text_dim))
+                .child(ui_favorites_section(app)),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("DATABASES").color(pal.text_dim))
+                .child(ui_database_tree(app)),
         );
-        if self.favorites.is_empty() {
-            ui.label(
-                RichText::new("no favourites — star a table below")
-                    .small()
-                    .color(pal.text_dim),
-            );
-            return;
-        }
-        let keys: Vec<TableKey> = self.favorites.iter().cloned().collect();
-        for key in keys {
-            let (conn_id, _, _) = &key;
-            let live = self.live.contains_key(conn_id);
-            ui.horizontal(|ui| {
-                let active = self.table_selection.as_ref() == Some(&key);
-                let label = ui.selectable_label(active, format!("{}.{}", key.1, key.2));
-                if label.clicked() {
-                    self.open_table(key.clone());
-                }
-                if ui.add(ghost_button("★").small()).clicked() {
-                    self.toggle_favorite(key);
-                }
-                if !live {
-                    ui.label(
-                        RichText::new("•")
-                            .small()
-                            .color(crate::theme::palette().text_dim),
-                    );
-                }
-            });
-        }
-    }
 
-    /// Databases (collapsing) → tables underneath every live connection.
-    fn ui_database_tree(&mut self, ui: &mut egui::Ui) {
-        let live_ids: Vec<i64> = self.live.keys().copied().collect();
-        if live_ids.is_empty() {
-            ui.label(
-                RichText::new("connect to a server to browse databases")
-                    .small()
-                    .color(crate::theme::palette().text_dim),
-            );
-            return;
-        }
-        for conn_id in live_ids {
-            let Some(live) = self.live.get(&conn_id) else {
-                continue;
-            };
-            if live.connecting || live.databases.is_empty() {
-                continue;
-            }
-            let databases = live.databases.clone();
+    let dock = row()
+        .key("sidebar-dock")
+        .w_full()
+        .py(8.0)
+        .center()
+        .border(1.0, pal.grid)
+        .child(pill("mcp-pill", "MCP: Stopped", pal.text_dim, None));
 
-            // Defer `open_table` (a whole-self method) until the `live` borrow
-            // ends, so the tree row closures only touch disjoint fields.
-            let mut requested_opens: Vec<TableKey> = Vec::new();
-            {
-                let live = self.live.get_mut(&conn_id).expect("connection still live");
-                for db in databases {
-                    let tables = live.tables.get(&db).cloned();
-                    let loading = live.loading_tables.contains(&db);
-
-                    let resp = egui::CollapsingHeader::new(RichText::new(&db).strong())
-                        .id_salt(("db", conn_id, &db))
-                        .show(ui, |ui| {
-                            if let Some(ts) = &tables {
-                                for table in ts {
-                                    let key = (conn_id, db.clone(), table.clone());
-                                    let active = live.selected_database.as_deref()
-                                        == Some(db.as_str())
-                                        && live.selected_table.as_deref() == Some(table.as_str());
-                                    let starred = self.favorites.contains(&key);
-                                    ui.horizontal(|ui| {
-                                        if ui.selectable_label(active, table).clicked() {
-                                            requested_opens.push(key.clone());
-                                        }
-                                        ui.add_space(4.0);
-                                        if starred {
-                                            if ui
-                                                .add(ghost_button("★").small())
-                                                .on_hover_text("Unfavorite")
-                                                .clicked()
-                                            {
-                                                self.favorites.remove(&key);
-                                            }
-                                        } else if ui
-                                            .add(ghost_button("☆").small())
-                                            .on_hover_text("Favorite")
-                                            .clicked()
-                                        {
-                                            self.favorites.insert(key);
-                                        }
-                                    });
-                                }
-                            } else if loading {
-                                ui.label(
-                                    RichText::new("loading…")
-                                        .small()
-                                        .color(crate::theme::palette().text_dim),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new("click to load")
-                                        .small()
-                                        .color(crate::theme::palette().text_dim),
-                                );
-                            }
-                        });
-
-                    let needs_load = tables.is_none() && !loading;
-                    if resp.header_response.clicked() && needs_load {
-                        live.loading_tables.insert(db.clone());
-                        live.selected_database = Some(db.clone());
-                        self.backend.send(Request::ListTables {
-                            conn_id,
-                            database: db,
-                        });
-                    }
-                }
-            }
-            for key in requested_opens {
-                self.open_table(key);
-            }
-        }
-    }
+    col()
+        .key("sidebar")
+        .w(264.0)
+        .h_full()
+        .fill(pal.bg)
+        .border(1.0, pal.grid)
+        .child(scroll_body)
+        .child(dock)
 }
 
-/// New-connection modal form (opened from the header "+ NEW CONNECTION").
-pub(crate) fn ui_new_connection_window(app: &mut TermdbApp, ctx: &egui::Context) {
-    if !app.show_new_connection {
-        return;
+fn ui_connection_list(app: &TermdbApp) -> El {
+    let pal = crate::theme::palette();
+    if app.connections.is_empty() {
+        return col()
+            .gap(2.0)
+            .child(text("no saved connections").color(pal.text_dim))
+            .child(text("use \"+ NEW CONNECTION\" above").color(pal.text_dim));
     }
-    let mut open = true;
-    let mut save = false;
-    let mut cancel = false;
-    egui::Window::new("New Connection")
-        .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .resizable(false)
-        .collapsible(false)
-        .show(ctx, |ui| {
-            egui::Grid::new("conn_form")
-                .num_columns(2)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut app.form.name);
-                    ui.end_row();
 
-                    ui.label("Engine");
-                    let prev = app.form.engine;
-                    egui::ComboBox::from_id_salt("conn_engine")
-                        .selected_text(app.form.engine.label())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut app.form.engine,
-                                Engine::Postgres,
-                                "PostgreSQL",
-                            );
-                            ui.selectable_value(&mut app.form.engine, Engine::Mysql, "MySQL");
-                        });
-                    if app.form.engine != prev {
-                        app.form.port = app.form.engine.default_port();
+    let mut list = col().gap(2.0);
+    for cfg in &app.connections {
+        let Some(id) = cfg.id else {
+            continue;
+        };
+        let connected = app.live.contains_key(&id);
+        let connecting = app.live.get(&id).map(|l| l.connecting).unwrap_or(false);
+        let selected = app.selected_id == Some(id);
+        let name = cfg.name.clone();
+        let name_del = name.clone();
+        let dot_color = if connecting {
+            pal.amber
+        } else if connected {
+            pal.green
+        } else {
+            pal.border_strong
+        };
+        let bg = if selected { pal.blue_soft } else { pal.bg };
+
+        let mut actions = row().gap(2.0).center_y();
+        if connected {
+            actions = actions.child(icon_button(format!("conn-disc-{id}"), "×", move |s| {
+                s.backend.send(Request::Disconnect { conn_id: id });
+            }));
+        }
+        actions = actions.child(icon_button(format!("conn-del-{id}"), "🗑", move |s| {
+            s.request_delete_connection(id, &name_del);
+        }));
+
+        let item = row()
+            .key(format!("conn-{id}"))
+            .w_full()
+            .px(6.0)
+            .py(4.0)
+            .justify_between()
+            .center_y()
+            .fill(bg)
+            .hover(pal.hover)
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .grow(1.0)
+                    .focusable(true)
+                    .on_press(move |s: &mut TermdbApp| {
+                        s.selected_id = Some(id);
+                        let is_live = s.live.contains_key(&id);
+                        let is_conn = s.live.get(&id).map(|l| l.connecting).unwrap_or(false);
+                        if !is_live && !is_conn {
+                            s.connect_to(id);
+                        }
+                    })
+                    .child(status_dot(dot_color))
+                    .child(text(name).color(pal.text)),
+            )
+            .child(actions);
+
+        list = list.child(item);
+    }
+    list
+}
+
+fn ui_favorites_section(app: &TermdbApp) -> El {
+    let pal = crate::theme::palette();
+    if app.favorites.is_empty() {
+        return text("no favourites — star a table below").color(pal.text_dim);
+    }
+
+    let mut list = col().gap(2.0);
+    for key in &app.favorites {
+        let key_open: TableKey = key.clone();
+        let key_unstar: TableKey = key.clone();
+        let active = app.table_selection.as_ref() == Some(key);
+        let bg = if active { pal.blue_soft } else { pal.bg };
+        let label = format!("{}.{}", key.1, key.2);
+        let item = row()
+            .key(format!("fav-{}-{}-{}", key.0, key.1, key.2))
+            .w_full()
+            .px(6.0)
+            .py(3.0)
+            .justify_between()
+            .center_y()
+            .fill(bg)
+            .hover(pal.hover)
+            .child(
+                row()
+                    .grow(1.0)
+                    .focusable(true)
+                    .on_press(move |s: &mut TermdbApp| {
+                        s.open_table(key_open.clone());
+                    })
+                    .child(text(label).color(pal.text)),
+            )
+            .child(ghost_button(
+                format!("fav-star-{}-{}-{}", key.0, key.1, key.2),
+                "★",
+                pal.amber,
+                move |s| {
+                    s.toggle_favorite(key_unstar.clone());
+                },
+            ));
+        list = list.child(item);
+    }
+    list
+}
+
+fn ui_database_tree(app: &TermdbApp) -> El {
+    let pal = crate::theme::palette();
+    if app.live.is_empty() {
+        return text("connect to a server to browse databases").color(pal.text_dim);
+    }
+
+    let mut tree = col().gap(6.0);
+    for (&conn_id, live) in &app.live {
+        if live.connecting || live.databases.is_empty() {
+            continue;
+        }
+        for db in &live.databases {
+            let db_name = db.clone();
+            let db_click = db.clone();
+            let expanded = live.selected_database.as_deref() == Some(db.as_str());
+            let tables = live.tables.get(db);
+            let loading = live.loading_tables.contains(db);
+            let arrow = if expanded { "▾" } else { "▸" };
+
+            let header = row()
+                .key(format!("db-{conn_id}-{db}"))
+                .w_full()
+                .px(4.0)
+                .py(3.0)
+                .gap(6.0)
+                .center_y()
+                .hover(pal.hover)
+                .focusable(true)
+                .on_press(move |s: &mut TermdbApp| {
+                    if let Some(l) = s.live.get_mut(&conn_id) {
+                        if l.selected_database.as_deref() == Some(db_click.as_str()) {
+                            l.selected_database = None;
+                        } else {
+                            l.selected_database = Some(db_click.clone());
+                            if !l.tables.contains_key(&db_click)
+                                && !l.loading_tables.contains(&db_click)
+                            {
+                                l.loading_tables.insert(db_click.clone());
+                                s.backend.send(Request::ListTables {
+                                    conn_id,
+                                    database: db_click.clone(),
+                                });
+                            }
+                        }
                     }
-                    ui.end_row();
+                })
+                .child(text(format!("{arrow} {db_name}")).color(pal.text));
 
-                    ui.label("Host");
-                    ui.text_edit_singleline(&mut app.form.host);
-                    ui.end_row();
+            let mut node = col().gap(2.0).child(header);
+            if expanded {
+                let mut children = col().pl(14.0).gap(2.0);
+                if let Some(ts) = tables {
+                    for table in ts {
+                        let key = (conn_id, db.clone(), table.clone());
+                        let key_open = key.clone();
+                        let key_star = key.clone();
+                        let active = live.selected_table.as_deref() == Some(table.as_str())
+                            && live.selected_database.as_deref() == Some(db.as_str());
+                        let starred = app.favorites.contains(&key);
+                        let bg = if active { pal.blue_soft } else { pal.bg };
+                        let star_glyph = if starred { "★" } else { "☆" };
+                        let star_color = if starred { pal.amber } else { pal.text_dim };
 
-                    ui.label("Port");
-                    ui.add(egui::DragValue::new(&mut app.form.port).range(1..=65535));
-                    ui.end_row();
-
-                    ui.label("Username");
-                    ui.text_edit_singleline(&mut app.form.username);
-                    ui.end_row();
-
-                    ui.label("Password");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.form.password)
-                            .password(true)
-                            .hint_text("stored in the vault"),
-                    );
-                    ui.end_row();
-
-                    ui.label("Database");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.form.database)
-                            .hint_text("optional initial database"),
-                    );
-                    ui.end_row();
-                });
-
-            if let Some(problem) = app.form.first_problem() {
-                ui.label(RichText::new(problem).color(crate::theme::palette().red));
+                        children = children.child(
+                            row()
+                                .key(format!("tbl-{conn_id}-{db}-{table}"))
+                                .w_full()
+                                .px(6.0)
+                                .py(2.0)
+                                .justify_between()
+                                .center_y()
+                                .fill(bg)
+                                .hover(pal.hover)
+                                .child(
+                                    row()
+                                        .grow(1.0)
+                                        .focusable(true)
+                                        .on_press(move |s: &mut TermdbApp| {
+                                            s.open_table(key_open.clone());
+                                        })
+                                        .child(text(table.clone()).color(pal.text)),
+                                )
+                                .child(ghost_button(
+                                    format!("star-{conn_id}-{db}-{table}"),
+                                    star_glyph,
+                                    star_color,
+                                    move |s| {
+                                        s.toggle_favorite(key_star.clone());
+                                    },
+                                )),
+                        );
+                    }
+                } else if loading {
+                    children = children.child(text("loading…").color(pal.text_dim));
+                } else {
+                    children = children.child(text("click to load").color(pal.text_dim));
+                }
+                node = node.child(children);
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!app.saving, primary_button("Save connection"))
-                        .clicked()
-                        && app.form.first_problem().is_none()
-                    {
-                        save = true;
-                    }
-                    if ui.add(super::outline_button("Cancel")).clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        });
-    if cancel {
-        open = false;
+            tree = tree.child(node);
+        }
     }
-    if save {
-        app.save_form();
+    tree
+}
+
+/// New-connection modal overlay (opened from the header "+ NEW CONNECTION").
+pub(crate) fn ui_new_connection_window(app: &TermdbApp) -> Option<El> {
+    if !app.show_new_connection {
+        return None;
     }
-    if !open {
-        app.show_new_connection = false;
+    let pal = crate::theme::palette();
+    let engine_row = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(text("Engine").color(pal.text_dim))
+        .child(
+            row()
+                .gap(6.0)
+                .child(outline_button(
+                    "conn-eng-pg",
+                    if app.form.engine == Engine::Postgres {
+                        "● PostgreSQL"
+                    } else {
+                        "PostgreSQL"
+                    },
+                    true,
+                    |s| {
+                        s.form.engine = Engine::Postgres;
+                        s.form.port = Engine::Postgres.default_port();
+                    },
+                ))
+                .child(outline_button(
+                    "conn-eng-my",
+                    if app.form.engine == Engine::Mysql {
+                        "● MySQL"
+                    } else {
+                        "MySQL"
+                    },
+                    true,
+                    |s| {
+                        s.form.engine = Engine::Mysql;
+                        s.form.port = Engine::Mysql.default_port();
+                    },
+                )),
+        );
+
+    let field_row = |label: &'static str, value: &str| {
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .gap(12.0)
+            .child(text(label).color(pal.text_dim))
+            .child(
+                row()
+                    .w(260.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .fill(pal.raised)
+                    .border(1.0, pal.border_strong)
+                    .child(text(if value.is_empty() { "—" } else { value }).color(pal.text)),
+            )
+    };
+
+    let problem = app.form.first_problem();
+    let can_save = !app.saving && problem.is_none();
+
+    let mut panel = col()
+        .key("new-conn-modal")
+        .w(460.0)
+        .padding(16.0)
+        .gap(8.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_strong)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(text("New Connection").color(pal.text))
+                .child(icon_button("btn-new-conn-x", "×", |s| {
+                    s.show_new_connection = false;
+                })),
+        )
+        .child(divider())
+        .child(field_row("Name", &app.form.name))
+        .child(engine_row)
+        .child(field_row("Host", &app.form.host))
+        .child(field_row("Port", &app.form.port.to_string()))
+        .child(field_row("Username", &app.form.username))
+        .child(field_row(
+            "Password",
+            if app.form.password.is_empty() {
+                ""
+            } else {
+                "••••••••"
+            },
+        ))
+        .child(field_row("Database", &app.form.database));
+
+    if let Some(err) = problem {
+        panel = panel.child(text(err).color(pal.red));
     }
+
+    panel = panel.child(divider()).child(
+        row()
+            .w_full()
+            .justify_between()
+            .child(outline_button("btn-conn-cancel", "Cancel", true, |s| {
+                s.show_new_connection = false;
+            }))
+            .child(primary_button(
+                "btn-conn-save",
+                "Save connection",
+                can_save,
+                |s| {
+                    s.save_form();
+                },
+            )),
+    );
+
+    Some(
+        col()
+            .key("new-conn-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .fill(pal.bg.alpha(0.75))
+            .child(panel),
+    )
 }

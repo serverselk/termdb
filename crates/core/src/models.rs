@@ -8,14 +8,16 @@ use serde::{Deserialize, Serialize};
 pub enum Engine {
     Mysql,
     Postgres,
+    Sqlite,
 }
 
 impl Engine {
-    /// Default listen port for the engine.
+    /// Default listen port for the engine (0 for file-based SQLite).
     pub fn default_port(self) -> u16 {
         match self {
             Engine::Mysql => 3306,
             Engine::Postgres => 5432,
+            Engine::Sqlite => 0,
         }
     }
 
@@ -24,6 +26,7 @@ impl Engine {
         match self {
             Engine::Mysql => "MySQL",
             Engine::Postgres => "PostgreSQL",
+            Engine::Sqlite => "SQLite",
         }
     }
 }

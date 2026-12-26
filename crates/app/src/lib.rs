@@ -3,4 +3,5 @@
 
 pub mod db;
 pub mod export;
+pub mod mcp;
 pub mod record;
